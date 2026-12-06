@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package proto.v1;
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_HOST = 1;
+  ROLE_ACCESSORY = 2;
+}
+
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  FEATURE_RAW_CAPTURE = 1;
+  FEATURE_MANUAL_EXPOSURE = 2;
+  FEATURE_MULTI_CAMERA = 3;
+}
+
+enum MediaFormat {
+  MEDIA_FORMAT_UNSPECIFIED = 0;
+  MEDIA_FORMAT_H264 = 1;
+  MEDIA_FORMAT_HEVC = 2;
+  MEDIA_FORMAT_AV1 = 3;
+  MEDIA_FORMAT_NV12 = 4;
+  MEDIA_FORMAT_MJPEG = 5;
+  MEDIA_FORMAT_YUY2 = 6;
+}
+
+message Resolution {
+  uint32 width = 1;
+  uint32 height = 2;
+}
+
+message FrameRateRange {
+  uint32 min_fps = 1;
+  uint32 max_fps = 2;
+}
+
+message Hello {
+  ProtocolVersion protocol_version = 1;
+  Role role = 2;
+  string device_id = 3;
+  string app_version = 4;
+  repeated Feature supported_features = 5;
+  uint32 max_control_message_size = 6;
+  uint32 max_media_fragment_size = 7;
+  uint64 session_id = 8;
+}
+
+message CapabilityEntry {
+  MediaFormat format = 1;
+  repeated Resolution supported_resolutions = 2;
+  FrameRateRange frame_rate_range = 3;
+  uint32 estimated_bytes_per_sec = 4;
+}
+
+message CapabilityList {
+  repeated CapabilityEntry entries = 1;
+}
+
+message FormatProposal {
+  MediaFormat format = 1;
+  Resolution resolution = 2;
+  uint32 frame_rate_fps = 3;
+}
+
+message ProbeRequest {
+  FormatProposal proposal = 1;
+}
+
+message ProbeResponse {
+  FormatProposal achievable = 1;
+  bool accepted = 2;
+}
+
+message CommitRequest {
+  FormatProposal proposal = 1;
+}
+
+message CommitAck {
+  FormatProposal committed = 1;
+}
+
+message StreamStart {}
+message StreamStop {}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Pong {
+  uint64 nonce = 1;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_VERSION_MISMATCH = 1;
+  ERROR_CODE_UNSUPPORTED_FORMAT = 2;
+  ERROR_CODE_NEGOTIATION_FAILED = 3;
+  ERROR_CODE_DEVICE_BUSY = 4;
+  ERROR_CODE_INTERNAL = 5;
+}
+
+message ErrorMessage {
+  ErrorCode code = 1;
+  string detail = 2;
+}
+
+// Reserved for future per-frame device controls. Adding a new oneof
+// case here (e.g. `white_balance`) is safe for old peers
+message ControlSetting {
+  oneof setting {
+    int32 exposure = 1;
+    int32 focus = 2;
+    float zoom = 3;
+    bool torch = 4;
+  }
+}
+
+message ControlSet {
+  repeated ControlSetting settings = 1;
+}
+
+// Top-level control-channel envelope.
+message ControlMessage {
+  oneof message {
+    Hello hello = 1;
+    CapabilityList capability_list = 2;
+    ProbeRequest probe_request = 3;
+    ProbeResponse probe_response = 4;
+    CommitRequest commit_request = 5;
+    CommitAck commit_ack = 6;
+    StreamStart stream_start = 7;
+    StreamStop stream_stop = 8;
+    Ping ping = 9;
+    Pong pong = 10;
+    ErrorMessage error = 11;
+    ControlSet control_set = 12;
+  }
+}

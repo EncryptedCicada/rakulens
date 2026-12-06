@@ -1,5 +1,5 @@
 {
-  description = "A flake for building and developing camoid";
+  description = "A flake for building and developing rakulens";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -27,9 +27,15 @@
           pipewire
           ffmpeg
           systemd
+          gst_all_1.gstreamer
+          # gst_all_1.gst-plugins-base
+          # gst_all_1.gst-plugins-good
+          # gst_all_1.gst-plugins-bad
+          # gst_all_1.gst-libav
         ];
 
         buildDeps = with pkgs; [
+          protobuf
           openssl
           pkg-config
           clang
