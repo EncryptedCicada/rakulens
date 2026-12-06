@@ -1,5 +1,6 @@
 use std::fmt::Display;
 
+use crate::model::classify::{self, AndroidLikelihood};
 use crate::model::mode::DeviceMode;
 use crate::model::runtime_options::RuntimeOptions;
 
@@ -29,6 +30,11 @@ pub struct DeviceMetadata {
     // An nusb opaque identifier for a device. Can refer to another device on the bus.
     // Not a unique identifier.
     pub nusb_id: nusb::DeviceId,
+    /// Last seen nusb handle info for this device. Needed to `open()` the device for
+    /// the AOA handshake/bulk driver since nusb has no lookup by `DeviceId`.
+    ///
+    /// \[**NOTE**\]: Ephemeral like `nusb_id`. Must be refreshed on every re-enumeration.
+    pub nusb_info: nusb::DeviceInfo,
     /// Identity object used to match devices across re-enumeration attempts as a fallback
     /// when serial number is not available.
     pub id: Identity,
@@ -46,6 +52,11 @@ pub struct DeviceMetadata {
     /// One of "Standard" or "Accessory" referring to a standard
     /// and Android accessory device respectively.
     pub mode: DeviceMode,
+    /// How likely this is an Android device (see `model::classify`).
+    /// Used to filter device listings.
+    pub likelihood: AndroidLikelihood,
+    /// \[**OPTIONAL**\] Negotiated USB link speed. Reported to the accessory in Hello.
+    pub speed: Option<nusb::Speed>,
     /// Extras used for servicing/managing device during program runtime.
     pub runtime_opts: RuntimeOptions,
 }
@@ -70,11 +81,14 @@ impl DeviceMetadata {
         let serial = nusb_devinfo.serial_number().map(|s| s.to_string());
 
         let mode = DeviceMode::from_vid_pid(vendor_id, product_id);
+        let likelihood = classify::classify(nusb_devinfo);
+        let speed = nusb_devinfo.speed();
 
         let runtime_opts = RuntimeOptions::default();
 
         Self {
             nusb_id,
+            nusb_info: nusb_devinfo.clone(),
             id,
             vendor_id,
             product_id,
@@ -82,6 +96,8 @@ impl DeviceMetadata {
             product,
             serial,
             mode,
+            likelihood,
+            speed,
             runtime_opts,
         }
     }

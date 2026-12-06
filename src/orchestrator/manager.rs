@@ -1,11 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::info;
+use tracing::{debug, error, info, warn};
 
+use crate::aoa::driver::AoaBulkDriver;
+use crate::aoa::handshake::trigger_aoa_mode;
 use crate::discoverer::command::DiscovererCommand;
 use crate::discoverer::event::DiscoveryEvent;
+use crate::error::AoaError;
+use crate::model::classify::AndroidLikelihood;
 use crate::model::device::DeviceMetadata;
+use crate::orchestrator::command::DeviceSummary;
+use crate::session::{self, SessionConfig, SessionEvent};
 use crate::{
     aoa::config::AccessoryConfig,
     database::{DbKey, DeviceDatabase},
@@ -23,22 +29,61 @@ pub struct DeviceManager {
     cmd_rx: mpsc::Receiver<ManagerCommand>,
     discovery: DiscovererRW,
     timeout: TimeoutHandler,
+    internal: InternalRW,
+    sessions: SessionsRW,
     state_broadcast_tx: broadcast::Sender<(DbKey, DeviceState)>,
     device_db: DeviceDatabase,
     aoa_config: AccessoryConfig,
 }
 
+/// Reconnect timeout bookkeeping. Each running timer is a spawned task that sends its
+/// `DbKey` on `tx` when it expires.
 pub struct TimeoutHandler {
     pub rx: mpsc::Receiver<DbKey>,
     pub tx: mpsc::Sender<DbKey>,
+    /// One per running timer. Sending on (or dropping) a canceller stops its timer.
     pub cancellers: HashMap<DbKey, oneshot::Sender<()>>,
+    /// How long a vanished selected device is waited for. `None` drops it immediately.
     pub duration: Option<Duration>,
 }
 
+/// Manager's side of the discovery engine: events in, commands out.
 pub struct DiscovererRW {
     pub rx: mpsc::Receiver<DiscoveryEvent>,
     pub tx: mpsc::Sender<DiscovererCommand>,
 }
+
+// TODO: [refactor] Fold reconnect timeout notifications (TimeoutHandler.rx) into this
+// channel as another InternalEvent variant so the actor has a single internal inbox.
+/// Events produced by tasks the manager spawned, reporting back into the actor loop.
+/// Spawned tasks never touch manager state directly.
+pub enum InternalEvent {
+    /// The AOA handshake task failed for a device.
+    HandshakeFailed { db_key: DbKey, error: AoaError },
+    /// The AOA handshake task died without reporting (panicked or was cancelled).
+    HandshakeAborted { db_key: DbKey },
+}
+
+/// Both ends of the internal event channel. The manager keeps `tx` to hand clones to
+/// the tasks it spawns.
+pub struct InternalRW {
+    pub rx: mpsc::Receiver<InternalEvent>,
+    pub tx: mpsc::Sender<InternalEvent>,
+}
+
+/// Protocol sessions the manager is running, plus the channel they report on.
+pub struct SessionsRW {
+    pub rx: mpsc::Receiver<SessionEvent>,
+    pub tx: mpsc::Sender<SessionEvent>,
+    /// One per running session. Aborting a session drops its USB handles.
+    pub running: HashMap<DbKey, tokio::task::AbortHandle>,
+    pub config: SessionConfig,
+}
+
+/// Attempts at opening the accessory right after it re-enumerated. udev may still be
+/// applying permissions (uaccess) to the fresh device node for a few milliseconds.
+const SESSION_OPEN_ATTEMPTS: u32 = 5;
+const SESSION_OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 const DB_VALUE_EXPECT_MSG: &str = "Lookup keys in managed devices map are \
 stored as references of actual keys from database.";
@@ -53,6 +98,8 @@ impl DeviceManager {
     ) -> (Self, broadcast::Receiver<(DbKey, DeviceState)>) {
         let (state_broadcast_tx, state_broadcast_rx) = broadcast::channel(64);
         let (timeout_tx, timeout_rx) = mpsc::channel(16);
+        let (internal_tx, internal_rx) = mpsc::channel(16);
+        let (session_tx, session_rx) = mpsc::channel(32);
 
         let manager = Self {
             managed_device: HashSet::new(),
@@ -67,6 +114,16 @@ impl DeviceManager {
                 tx: timeout_tx,
                 cancellers: HashMap::new(),
                 duration: reconnect_timeout,
+            },
+            internal: InternalRW {
+                rx: internal_rx,
+                tx: internal_tx,
+            },
+            sessions: SessionsRW {
+                rx: session_rx,
+                tx: session_tx,
+                running: HashMap::new(),
+                config: SessionConfig::default(),
             },
             state_broadcast_tx,
             device_db: DeviceDatabase::new(),
@@ -90,19 +147,53 @@ impl DeviceManager {
          */
 
         info!("Device Manager started. Performing initialization.");
-        self.discovery.tx.send(DiscovererCommand::TriggerRescan);
+        // NOTE: `send` is async. Without `.await` the future is dropped and nothing is sent.
+        if self
+            .discovery
+            .tx
+            .send(DiscovererCommand::TriggerRescan)
+            .await
+            .is_err()
+        {
+            error!("Discovery engine is not running. Device Manager can't build its database.");
+            return;
+        }
+
         loop {
             tokio::select! {
                 Some(event) = self.discovery.rx.recv() => {
-                    self.handle_discovery_event(event).await;
+                    if let Err(e) = self.handle_discovery_event(event).await {
+                        warn!("Failed to handle discovery event: {e}");
+                    }
                 }
 
                 Some(cmd) = self.cmd_rx.recv() => {
-                    self.handle_command(cmd).await;
+                    if let Err(e) = self.handle_command(cmd).await {
+                        warn!("Failed to handle command: {e}");
+                    }
                 }
 
                 Some(timeout_event) = self.timeout.rx.recv() => {
-                    self.handle_timeout(timeout_event).await;
+                    if let Err(e) = self.handle_timeout(timeout_event).await {
+                        warn!("Failed to handle reconnect timeout: {e}");
+                    }
+                }
+
+                Some(session_event) = self.sessions.rx.recv() => {
+                    self.handle_session_event(session_event);
+                }
+
+                Some(internal_event) = self.internal.rx.recv() => {
+                    if let Err(e) = self.handle_internal_event(internal_event).await {
+                        warn!("Failed to handle internal event: {e}");
+                    }
+                }
+
+                // Every input closed. Can't normally happen since the manager owns the
+                // internal/timeout senders, but without this arm `select!` would panic.
+                else => {
+                    info!("Device Manager shutting down.");
+                    return;
                 }
             }
         }
@@ -117,24 +208,154 @@ impl DeviceManager {
     }
 
     async fn handle_command(&mut self, cmd: ManagerCommand) -> ManagerResult<()> {
+        // NOTE: Replies are best effort. A client that stopped waiting dropped its
+        // receiver, which is not an error for the manager.
         match cmd {
             ManagerCommand::SelectDevice { identity, reply } => {
                 if let Some(item) = self.device_db.get_mut(&identity) {
-                    
+                    item.0.runtime_opts.is_selected = true;
+                    let state = item.0.runtime_opts.state.clone();
+                    self.managed_device.insert(identity);
+
+                    match state {
+                        DeviceState::Connected => self.initiate_aoa_transition(identity),
+                        DeviceState::ReadyAccessory => self.spawn_session(identity),
+                        // Missing devices are handled on reconnect (see handle_device_connected).
+                        _ => debug!("Device {identity} selected while {state:?}. Nothing to do yet."),
+                    }
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(ManagerError::DeviceNotFound.into()));
                 }
             }
-            _ => {}
+            ManagerCommand::DeselectDevice { identity, reply } => {
+                if let Some(item) = self.device_db.get_mut(&identity) {
+                    item.0.runtime_opts.is_selected = false;
+                    // NOTE: The host can't send a phone back to standard mode, so accessory
+                    // side devices stay accessory side (and managed) after a deselect.
+                    // A device mid transition is allowed to finish its transition.
+                    if !item.0.runtime_opts.is_manageable() {
+                        self.managed_device.remove(&identity);
+                    }
+                    self.stop_session(identity);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(ManagerError::DeviceNotFound.into()));
+                }
+            }
+            ManagerCommand::ListDevices { include_all, reply } => {
+                let mut listing: Vec<DeviceSummary> = self
+                    .device_db
+                    .iter()
+                    .filter(|(_, value)| {
+                        include_all
+                            || value.0.likelihood.is_listed()
+                            || value.0.runtime_opts.is_manageable()
+                    })
+                    .map(|(key, value)| DeviceSummary::from_metadata(*key, &value.0))
+                    .collect();
+                listing.sort_by_key(|summary| summary.key);
+                let _ = reply.send(listing);
+            }
+            ManagerCommand::RenameDisplayName {
+                identity,
+                name,
+                reply,
+            } => {
+                if let Some(item) = self.device_db.get_mut(&identity) {
+                    // TODO: [feature] Update the PipeWire node description when streaming.
+                    item.0.runtime_opts.pw_name = Some(name);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(ManagerError::DeviceNotFound.into()));
+                }
+            }
+            ManagerCommand::GetCapabilities { identity, reply } => {
+                let result = match self.device_db.get(&identity) {
+                    Some(item) => item
+                        .0
+                        .runtime_opts
+                        .capabilities
+                        .clone()
+                        .ok_or(ManagerError::CapabilitiesNotAvailable),
+                    None => Err(ManagerError::DeviceNotFound),
+                };
+                let _ = reply.send(result.map_err(Into::into));
+            }
+            // TODO: [feature] ProbeAndCommit and SetCameraControls need a protocol session.
+            // Until then the reply sender is dropped and clients see `ResponseDropped`.
+            _ => {
+                warn!("Command handler unimplemented.")
+            }
         }
-        todo!()
+        Ok(())
     }
 
     async fn handle_timeout(&mut self, db_key: DbKey) -> ManagerResult<()> {
         // TODO: [state_update] If there are more states in the future representing timeouts etc, add
         // a change of state here for the device.
 
-        self.drop_device(db_key);
+        self.timeout.cancellers.remove(&db_key);
+
+        // The timer may have fired just before the device came back (its notification
+        // was already queued when the canceller ran), so re-check the state.
+        let still_missing = self
+            .device_db
+            .get(&db_key)
+            .is_some_and(|item| item.0.runtime_opts.state.is_missing());
+
+        if still_missing {
+            info!("Reconnect timeout expired for device db-key {db_key}. Dropping it.");
+            self.drop_device(db_key).await;
+        }
 
         Ok(())
+    }
+
+    async fn handle_internal_event(&mut self, event: InternalEvent) -> ManagerResult<()> {
+        match event {
+            InternalEvent::HandshakeFailed { db_key, error } => {
+                // ACCESSORY_START frequently reports an error because the phone resets its
+                // USB stack before acknowledging the request. Treat it as a possible success
+                // and let the transition matcher decide.
+                if matches!(error, AoaError::AccessoryStartFailed(..)) {
+                    debug!(
+                        "ACCESSORY_START for device db-key {db_key} errored ({error}). \
+                        Device probably reset already; awaiting re-enumeration."
+                    );
+                    return Ok(());
+                }
+
+                warn!("AOA handshake failed for device db-key {db_key}: {error}");
+                self.revert_failed_transition(db_key);
+            }
+            InternalEvent::HandshakeAborted { db_key } => {
+                error!("AOA handshake task for device db-key {db_key} died unexpectedly.");
+                self.revert_failed_transition(db_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a device whose handshake failed back to `Connected` and deselects it.
+    /// No-op if the device is gone or already moved past `EnteringAccessory`.
+    fn revert_failed_transition(&mut self, db_key: DbKey) {
+        // Device may have been unplugged meanwhile.
+        let Some(item) = self.device_db.get_mut(&db_key) else {
+            return;
+        };
+
+        if item.0.runtime_opts.state == DeviceState::EnteringAccessory {
+            // TODO: [state_update] Move to an Error state carrying the reason instead
+            // of silently falling back to Connected.
+            item.0.runtime_opts.state = DeviceState::Connected;
+            // Deselect so a reconnect doesn't retry a handshake that can't work.
+            item.0.runtime_opts.is_selected = false;
+            self.managed_device.remove(&db_key);
+            let _ = self
+                .state_broadcast_tx
+                .send((db_key, DeviceState::Connected));
+        }
     }
 
     async fn handle_device_connected(
@@ -151,14 +372,12 @@ impl DeviceManager {
 
             if let Some(match_key) = matched_key {
                 // Handle matched
-                let cancel_tx = self
-                    .timeout
-                    .cancellers
-                    .remove(&match_key)
-                    .expect(DB_VALUE_EXPECT_MSG);
 
-                // Cancel timeout for device
-                cancel_tx.send(());
+                // Cancel reconnect timeout for device if one is running. Devices that were
+                // EnteringAccessory never have one, so absence is normal.
+                if let Some(cancel_tx) = self.timeout.cancellers.remove(&match_key) {
+                    let _ = cancel_tx.send(());
+                }
 
                 let old_db_item = self
                     .device_db
@@ -166,41 +385,64 @@ impl DeviceManager {
                     .expect(DB_VALUE_EXPECT_MSG);
 
                 // Update critical fields representing physical usb device
+                // NOTE: vendor_id/product_id/serial intentionally keep describing the phone
+                // in standard mode so the entry can be re-matched once it leaves accessory mode.
                 old_db_item.0.nusb_id = dev_meta.nusb_id;
+                old_db_item.0.nusb_info = dev_meta.nusb_info;
                 old_db_item.0.id = dev_meta.id;
+                old_db_item.0.mode = dev_meta.mode;
+                old_db_item.0.likelihood = AndroidLikelihood::Accessory;
+                old_db_item.0.speed = dev_meta.speed;
                 old_db_item.0.runtime_opts.state = DeviceState::ReadyAccessory;
-                self.state_broadcast_tx
+                let is_selected = old_db_item.0.runtime_opts.is_selected;
+                self.managed_device.insert(match_key);
+                let _ = self
+                    .state_broadcast_tx
                     .send((match_key, DeviceState::ReadyAccessory));
 
+                // TODO: [feature] Resume the committed format once probe/commit exists.
+                if is_selected {
+                    self.spawn_session(match_key);
+                }
+
                 // Reply with appropriate db_key to scanner
-                data.1.send(match_key);
+                let _ = data.1.send(match_key);
             } else {
                 // Handle new unique device in accessory
+                // TODO: [feature] A Missing entry (cable bump) could come back directly in
+                // accessory mode. Try `contains_get` against Missing entries before inserting.
                 dev_meta.runtime_opts.state = DeviceState::ReadyAccessory;
                 let new_dev_key = self.device_db.insert(dev_meta)?;
                 self.managed_device.insert(new_dev_key);
-                self.state_broadcast_tx
+                let _ = self
+                    .state_broadcast_tx
                     .send((new_dev_key, DeviceState::ReadyAccessory));
 
                 // Reply with appropriate db_key to scanner
-                data.1.send(new_dev_key);
+                let _ = data.1.send(new_dev_key);
             }
 
             // Cleanup managed devices and timeout cancellers
             for key in expired_keys {
+                warn!("AOA transition for device db-key {key} timed out.");
                 self.managed_device.remove(&key);
                 self.timeout.cancellers.remove(&key);
 
                 // Update state of expired devices in db
-                self.device_db
-                    .get_mut(&key)
-                    .expect(DB_VALUE_EXPECT_MSG)
-                    .0
-                    .runtime_opts
-                    .state = DeviceState::Missing;
+                let expired_item = self.device_db.get_mut(&key).expect(DB_VALUE_EXPECT_MSG);
+                expired_item.0.runtime_opts.state = DeviceState::Missing;
+                // Deselect so a phone that can't enter accessory mode isn't handshaked
+                // again in a loop every time it re-appears.
+                expired_item.0.runtime_opts.is_selected = false;
 
                 // Send broadcast updating state of missing devices.
-                self.state_broadcast_tx.send((key, DeviceState::Missing));
+                let _ = self.state_broadcast_tx.send((key, DeviceState::Missing));
+
+                // Give it the usual reconnect grace (it may come back in standard mode),
+                // otherwise forget it.
+                if !self.start_reconnect_timer(key) {
+                    self.drop_device(key).await;
+                }
             }
         } else {
             // Handle actually new non accessory device entry to db
@@ -208,6 +450,11 @@ impl DeviceManager {
             // New device may be one which was entering accessory earlier but failed
             // Check presense in database and if present change things on old key
             if let Some(existing_key) = self.device_db.contains_get(&dev_meta) {
+                // Device came back within its reconnect timeout.
+                if let Some(cancel_tx) = self.timeout.cancellers.remove(&existing_key) {
+                    let _ = cancel_tx.send(());
+                }
+
                 let db_value_mut = self
                     .device_db
                     .get_mut(&existing_key)
@@ -215,19 +462,32 @@ impl DeviceManager {
                 db_value_mut.0.runtime_opts.state = DeviceState::Connected;
                 db_value_mut.0.id = dev_meta.id;
                 db_value_mut.0.nusb_id = dev_meta.nusb_id;
+                db_value_mut.0.nusb_info = dev_meta.nusb_info;
+                db_value_mut.0.mode = dev_meta.mode;
+                db_value_mut.0.likelihood = dev_meta.likelihood;
+                db_value_mut.0.speed = dev_meta.speed;
+                let is_selected = db_value_mut.0.runtime_opts.is_selected;
 
-                self.state_broadcast_tx
+                let _ = self
+                    .state_broadcast_tx
                     .send((existing_key, DeviceState::Connected));
 
-                data.1.send(existing_key);
+                let _ = data.1.send(existing_key);
+
+                // User intent survives the reconnect: switch it back into accessory mode.
+                if is_selected {
+                    info!("Selected device db-key {existing_key} reconnected. Re-entering accessory mode.");
+                    self.initiate_aoa_transition(existing_key);
+                }
             } else {
                 dev_meta.runtime_opts.state = DeviceState::Connected;
                 let new_dev_key = self.device_db.insert(dev_meta)?;
 
-                self.state_broadcast_tx
+                let _ = self
+                    .state_broadcast_tx
                     .send((new_dev_key, DeviceState::Connected));
 
-                data.1.send(new_dev_key);
+                let _ = data.1.send(new_dev_key);
             }
         }
 
@@ -235,6 +495,12 @@ impl DeviceManager {
     }
 
     async fn handle_device_disconnected(&mut self, db_key: DbKey) -> ManagerResult<()> {
+        let Some(db_value) = self.device_db.get(&db_key) else {
+            return Err(ManagerError::DeviceNotFound);
+        };
+        let state = db_value.0.runtime_opts.state.clone();
+        let is_selected = db_value.0.runtime_opts.is_selected;
+
         if self.managed_device.contains(&db_key) {
             /*
              * Device was managed
@@ -243,39 +509,39 @@ impl DeviceManager {
              * Broadcast state
              * Else drop device from database
              */
-            let db_value = self
-                .device_db
-                .get_mut(&db_key)
-                .expect(DB_VALUE_EXPECT_MSG);
 
-            if matches!(
-                db_value.0.runtime_opts.state,
-                DeviceState::EnteringAccessory
-            ) {
+            // Expected disconnect: the device is re-enumerating into accessory mode.
+            // Keep the entry (and its EnteringAccessory state) for the matcher.
+            if state == DeviceState::EnteringAccessory {
                 self.matcher.register(db_key);
+                return Ok(());
             }
 
-            if matches!(db_value.0.runtime_opts.state, DeviceState::Streaming) {
-                if let Some(timeout_duration) = self.timeout.duration {
-                    let (cancel_tx, cancel_rx) = oneshot::channel();
+            // Unexpected disconnect of a selected accessory side device: keep the entry
+            // for the reconnect timeout so the same logical device can be resumed.
+            // NOTE: Previously only Streaming devices got a timeout. A selected device
+            // sitting in ReadyAccessory deserves the same grace.
+            // The session's USB handles died with the device either way.
+            self.stop_session(db_key);
 
-                    self.timeout.cancellers.insert(db_key, cancel_tx);
-                    let internal_tx = self.timeout.tx.clone();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = tokio::time::sleep(timeout_duration) => {
-                                internal_tx.send(db_key).await;
-                            }
-
-                            _ = cancel_rx => {}
-                        }
-                    });
-                }
+            if is_selected
+                && matches!(state, DeviceState::ReadyAccessory | DeviceState::Streaming)
+                && self.start_reconnect_timer(db_key)
+            {
+                self.device_db
+                    .get_mut(&db_key)
+                    .expect(DB_VALUE_EXPECT_MSG)
+                    .0
+                    .runtime_opts
+                    .state = DeviceState::Missing;
+                let _ = self.state_broadcast_tx.send((db_key, DeviceState::Missing));
+                return Ok(());
             }
-
-            db_value.0.runtime_opts.state = DeviceState::Missing;
-            self.state_broadcast_tx.send((db_key, DeviceState::Missing));
         }
+
+        // TODO: [state_update] Broadcasting Missing for a device that is about to be
+        // dropped is ambiguous for clients. Add a dedicated "removed" notification.
+        let _ = self.state_broadcast_tx.send((db_key, DeviceState::Missing));
         self.drop_device(db_key).await;
         Ok(())
     }
@@ -299,7 +565,13 @@ impl DeviceManager {
          * no longer fit our needs as we need manageable+resumeable devices.
          */
 
-        for entry in snapshot.0 {
+        for mut entry in snapshot.0 {
+            // Scanner marks everything Connected. Devices already in accessory mode at
+            // startup (e.g. app restarted while a phone stayed plugged in) are ready.
+            if entry.mode.is_aoa_true_accessory() {
+                entry.runtime_opts.state = DeviceState::ReadyAccessory;
+            }
+
             let key = self
                 .device_db
                 .insert(entry)
@@ -312,13 +584,176 @@ impl DeviceManager {
             response.push((nusb_id, key));
         }
 
-        snapshot.1.send(response);
+        let _ = snapshot.1.send(response);
 
         for keys in self.device_db.get_devices_manageable() {
             self.managed_device.insert(keys);
         }
 
         Ok(())
+    }
+
+    /// Kick off the AOA handshake for a connected device.
+    ///
+    /// The handshake runs in its own task so the actor loop never waits on USB I/O.
+    /// Success is observed indirectly: the device disconnects (transition gets registered)
+    /// and re-enumerates in accessory mode (transition gets matched). Failures come back
+    /// as `InternalEvent::HandshakeFailed`.
+    fn initiate_aoa_transition(&mut self, db_key: DbKey) {
+        let Some(item) = self.device_db.get_mut(&db_key) else {
+            warn!("Asked to start AOA transition for unknown device db-key {db_key}.");
+            return;
+        };
+
+        item.0.runtime_opts.state = DeviceState::EnteringAccessory;
+        let device_info = item.0.nusb_info.clone();
+        self.managed_device.insert(db_key);
+        let _ = self
+            .state_broadcast_tx
+            .send((db_key, DeviceState::EnteringAccessory));
+        info!("Initiating AOA transition for device db-key {db_key}.");
+
+        let config = self.aoa_config.clone();
+        let internal_tx = self.internal.tx.clone();
+        let handshake = tokio::spawn(async move { trigger_aoa_mode(&device_info, &config).await });
+
+        // Supervise the handshake task. A panic inside a spawned task only kills that
+        // task, so without this the device would sit in EnteringAccessory forever.
+        tokio::spawn(async move {
+            let event = match handshake.await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => InternalEvent::HandshakeFailed { db_key, error },
+                Err(_join_error) => InternalEvent::HandshakeAborted { db_key },
+            };
+            let _ = internal_tx.send(event).await;
+        });
+    }
+
+    /// Spawns a reconnect timer for `db_key` that notifies the actor through
+    /// `TimeoutHandler.rx` unless cancelled first.
+    ///
+    /// Returns `false` (and spawns nothing) when no reconnect timeout is configured.
+    fn start_reconnect_timer(&mut self, db_key: DbKey) -> bool {
+        let Some(timeout_duration) = self.timeout.duration else {
+            return false;
+        };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+
+        // Replacing an older canceller drops it, which resolves the old task's
+        // `cancel_rx` and ends that task.
+        self.timeout.cancellers.insert(db_key, cancel_tx);
+        let internal_tx = self.timeout.tx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(timeout_duration) => {
+                    let _ = internal_tx.send(db_key).await;
+                }
+
+                _ = cancel_rx => {}
+            }
+        });
+
+        true
+    }
+
+    /// Starts the protocol session for an accessory side device, unless one is running.
+    ///
+    /// Opening the bulk endpoints and the whole Hello/Ping exchange happen in the spawned
+    /// task. Results arrive as `SessionEvent`s on `SessionsRW.rx`.
+    fn spawn_session(&mut self, db_key: DbKey) {
+        if self
+            .sessions
+            .running
+            .get(&db_key)
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return;
+        }
+
+        let Some(item) = self.device_db.get(&db_key) else {
+            warn!("Asked to start a session for unknown device db-key {db_key}.");
+            return;
+        };
+        let device_info = item.0.nusb_info.clone();
+        let link_speed = session::usb_speed_to_proto(item.0.speed);
+        let config = self.sessions.config;
+        let events = self.sessions.tx.clone();
+
+        info!("Starting protocol session for device db-key {db_key}.");
+        let task = tokio::spawn(async move {
+            let mut attempt = 1;
+            let driver = loop {
+                match AoaBulkDriver::open(&device_info).await {
+                    Ok(driver) => break Ok(driver),
+                    Err(e) if attempt < SESSION_OPEN_ATTEMPTS => {
+                        debug!("Opening accessory db-key {db_key} failed (attempt {attempt}): {e}");
+                        attempt += 1;
+                        tokio::time::sleep(SESSION_OPEN_RETRY_DELAY).await;
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+
+            let reason = match driver {
+                Ok(driver) => {
+                    let (reader, writer) = driver.split();
+                    session::run_session(db_key, reader, writer, link_speed, config, events.clone())
+                        .await
+                }
+                Err(e) => e.into(),
+            };
+            let _ = events.send(SessionEvent::Closed { db_key, reason }).await;
+        });
+
+        self.sessions.running.insert(db_key, task.abort_handle());
+    }
+
+    /// Aborts a running session. Its `Closed` event is never sent; the caller already knows.
+    fn stop_session(&mut self, db_key: DbKey) {
+        if let Some(handle) = self.sessions.running.remove(&db_key) {
+            handle.abort();
+            debug!("Stopped protocol session for device db-key {db_key}.");
+        }
+    }
+
+    /// Stores what a session learned about its phone.
+    fn handle_session_event(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::Established { db_key, peer } => {
+                debug!("Device db-key {db_key} runs Rakulens app {}.", peer.app_version);
+            }
+            SessionEvent::Cameras { db_key, cameras } => {
+                if let Some(item) = self.device_db.get_mut(&db_key) {
+                    item.0.runtime_opts.cameras = Some(cameras);
+                }
+            }
+            SessionEvent::Capabilities {
+                db_key,
+                capabilities,
+            } => {
+                if let Some(item) = self.device_db.get_mut(&db_key) {
+                    item.0.runtime_opts.capabilities = Some(capabilities);
+                }
+            }
+            SessionEvent::Closed { db_key, reason } => {
+                warn!("Protocol session for device db-key {db_key} ended: {reason}");
+                // Never remove a handle that is still running: it may belong to a newer
+                // session started meanwhile. The ending task itself is usually still
+                // finishing this very send, so its handle often stays behind; that's fine,
+                // `spawn_session` treats finished handles as absent and overwrites them.
+                if self
+                    .sessions
+                    .running
+                    .get(&db_key)
+                    .is_some_and(|handle| handle.is_finished())
+                {
+                    self.sessions.running.remove(&db_key);
+                }
+                // TODO: [feature] Retry policy (e.g. reopen after a HelloTimeout once the user
+                // accepted the Android prompt) and a session state visible to clients.
+            }
+        }
     }
 
     async fn drop_device(&mut self, db_key: DbKey) {
@@ -328,6 +763,10 @@ impl DeviceManager {
         // conditional logic may be required.
 
         self.managed_device.remove(&db_key);
+        self.stop_session(db_key);
+        // Dropping a canceller ends its timer task.
+        self.timeout.cancellers.remove(&db_key);
+        self.matcher.cancel(&db_key);
         self.device_db.remove(&db_key);
     }
 }

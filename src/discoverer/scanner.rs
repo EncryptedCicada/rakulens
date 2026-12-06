@@ -11,6 +11,9 @@ use crate::{
     model::{device::DeviceMetadata, state::DeviceState},
 };
 
+/// Buffer size of the command channel into the discovery engine.
+const COMMAND_BUFFER: usize = 16;
+
 /// Handle to the usb bus event watcher.
 pub struct Discoverer {
     /// Tokio mpsc channel tx for sending usb event notifications.
@@ -29,7 +32,9 @@ pub struct Discoverer {
 impl Discoverer {
     /// Instantiate the USB device discovery engine and run in a tokio thread.
     pub fn spawn(event_tx: mpsc::Sender<DiscoveryEvent>) -> mpsc::Sender<DiscovererCommand> {
-        let (cmd_tx, cmd_rx) = mpsc::channel(usize::MAX);
+        // NOTE: Tokio caps bounded channels at `Semaphore::MAX_PERMITS` (usize::MAX >> 3)
+        // and panics above that. Commands are rare so a small buffer is plenty.
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_BUFFER);
 
         let mut engine = Self {
             event_tx,
@@ -70,6 +75,13 @@ impl Discoverer {
                 Some(event) = watcher.next() => {
                     self.handle_hotplug_event(event).await?;
                 }
+
+                // Every branch disabled (manager gone and watcher ended). Without this arm
+                // `select!` panics.
+                else => {
+                    info!("USB Discovery Engine shutting down.");
+                    return Ok(());
+                }
             }
         }
     }
@@ -80,6 +92,9 @@ impl Discoverer {
     ///
     /// Should only be used for first enumeration. Subsequent
     /// events are handled asynchronously in the select loop.
+    ///
+    // TODO: [feature] A second rescan re-sends every device. Diff against `device_map`
+    // instead (synthetic disconnects for vanished ids, connects only for new ones).
     pub async fn perform_scan(&mut self) -> DiscovererResult<()> {
         let raw_devices = nusb::list_devices()
             .await
@@ -128,13 +143,22 @@ impl Discoverer {
     ) -> DiscovererResult<()> {
         match event {
             HotplugEvent::Connected(devinfo) => {
+                // The watcher starts before the initial scan, so devices plugged in while
+                // the scan runs show up both in the snapshot and as a queued hotplug event.
+                if self.device_map.contains_key(&devinfo.id()) {
+                    return Ok(());
+                }
+
                 let (reply_tx, reply_rx) = oneshot::channel();
-                self.event_tx
+                if self
+                    .event_tx
                     .send(DiscoveryEvent::DeviceConnected((devinfo.clone(), reply_tx)))
                     .await
-                    .map_err(|_| {
-                        error!("Hotplug event (connect) unserviced! Event receiver dropped.")
-                    });
+                    .is_err()
+                {
+                    error!("Hotplug event (connect) unserviced! Event receiver dropped.");
+                    return Err(DiscovererError::ResponseChannelClosed);
+                }
 
                 match reply_rx.await {
                     Ok(db_key) => {
@@ -151,14 +175,17 @@ impl Discoverer {
             HotplugEvent::Disconnected(devid) => {
                 match self.device_map.remove(&devid) {
                     Some(db_key) => {
-                        self.event_tx
+                        if self
+                            .event_tx
                             .send(DiscoveryEvent::DeviceDisconnected(db_key))
                             .await
-                            .map_err(|_| {
-                                error!(
-                                    "Hotplug event (disconnect) unserviced! Event receiver dropped."
-                                )
-                            });
+                            .is_err()
+                        {
+                            error!(
+                                "Hotplug event (disconnect) unserviced! Event receiver dropped."
+                            );
+                            return Err(DiscovererError::ResponseChannelClosed);
+                        }
                     }
                     None => {}
                 };

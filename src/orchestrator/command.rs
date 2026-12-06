@@ -1,6 +1,10 @@
 use crate::error::Result;
 use crate::{
-    database::{DbKey, DbValue},
+    database::DbKey,
+    model::{
+        classify::AndroidLikelihood, device::DeviceMetadata, mode::DeviceMode,
+        state::DeviceState,
+    },
     wire::control::{CapabilityList, ControlSet, FormatProposal},
 };
 use tokio::sync::oneshot;
@@ -9,6 +13,7 @@ use tokio::sync::oneshot;
  * 1. Group commands into logical groups.
  * 2. Add separate commands to set/change timeout defaults.
  * 3. Add command to set persistence for a device.
+ * 4. Add command to get all active devices.
 */
 pub enum ManagerCommand {
     SelectDevice {
@@ -21,8 +26,11 @@ pub enum ManagerCommand {
         reply: oneshot::Sender<Result<()>>,
     },
 
+    /// Lists likely Android devices plus anything managed. With `include_all` set,
+    /// every USB device in the database is listed.
     ListDevices {
-        reply: oneshot::Sender<Vec<DbValue>>,
+        include_all: bool,
+        reply: oneshot::Sender<Vec<DeviceSummary>>,
     },
 
     RenameDisplayName {
@@ -47,4 +55,41 @@ pub enum ManagerCommand {
         control_set: ControlSet,
         reply: oneshot::Sender<Result<()>>,
     },
+}
+
+/// Read-only snapshot of a device handed out to clients. Decoupled from the database
+/// entry so clients never hold references into manager owned state.
+#[derive(Debug, Clone)]
+pub struct DeviceSummary {
+    pub key: DbKey,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub serial: Option<String>,
+    pub mode: DeviceMode,
+    /// How likely this is an Android device (see `model::classify`).
+    pub likelihood: AndroidLikelihood,
+    pub state: DeviceState,
+    pub is_selected: bool,
+    /// Custom display name for the camera node, if the user set one.
+    pub pw_name: Option<String>,
+}
+
+impl DeviceSummary {
+    pub fn from_metadata(key: DbKey, metadata: &DeviceMetadata) -> Self {
+        Self {
+            key,
+            vendor_id: metadata.vendor_id,
+            product_id: metadata.product_id,
+            manufacturer: metadata.manufacturer.clone(),
+            product: metadata.product.clone(),
+            serial: metadata.serial.clone(),
+            mode: metadata.mode.clone(),
+            likelihood: metadata.likelihood,
+            state: metadata.runtime_opts.state.clone(),
+            is_selected: metadata.runtime_opts.is_selected,
+            pw_name: metadata.runtime_opts.pw_name.clone(),
+        }
+    }
 }

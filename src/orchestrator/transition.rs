@@ -6,11 +6,14 @@ use tracing::{debug, info, warn};
 
 /// Default timeout duration for expecting AOA transition.
 ///
-/// Idea is that 1 second is realistically not enough for an average user
+/// Idea is that 3 seconds is realistically not enough for an average user
 /// to switch to a different physical device on the same port and enables
 /// our fallback identifier to function as a stable similarity identifier
-/// within this second.
-pub const DEFAULT_TRANSITION_TIMEOUT: Duration = Duration::from_secs(1);
+/// within this window.
+///
+/// \[**NOTE**\]: Was 1 second. Re-enumeration plus kernel settle time can exceed
+/// that on slower phones/hubs, so the window was widened.
+pub const DEFAULT_TRANSITION_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct PendingTransition {
     pub initiated_at: Instant,
@@ -105,6 +108,12 @@ impl TransitionMatcher {
         self.pending.insert(db_key, PendingTransition::default());
     }
 
+    /// Drop a pending transition (e.g. user deselected the device mid-transition).
+    /// Returns `true` if one was pending.
+    pub fn cancel(&mut self, db_key: &DbKey) -> bool {
+        self.pending.remove(db_key).is_some()
+    }
+
     /// Finds if a new device matches a registered transition.
     ///
     /// Returns a tuple of DbKey and Vec<DbKey> corresponding to
@@ -119,9 +128,12 @@ impl TransitionMatcher {
         let mut matched_key = None;
 
         for (key, transition) in &self.pending {
-            let pending_metadata = database
-                .get(key)
-                .expect("Guaranteed by promise by Device Manager.");
+            // Device Manager promises to keep entries with pending transitions in the DB.
+            // A violation is a bug, but not one worth crashing the manager over.
+            let Some(pending_metadata) = database.get(key) else {
+                warn!("Pending AOA transition for db-key {key} has no DB entry. Skipping.");
+                continue;
+            };
             if transition.matches(&pending_metadata.0, new_device_metadata, self.timeout) {
                 matched_key = Some(key.clone());
                 break;

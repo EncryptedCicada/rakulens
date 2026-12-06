@@ -1,5 +1,5 @@
 use crate::model::state::DeviceState;
-use crate::wire::control::{CapabilityList, MediaFormat};
+use crate::wire::control::{CameraList, CapabilityList, MediaFormat};
 
 pub struct RuntimeOptions {
     /// Flag determining whether device configuration
@@ -16,12 +16,23 @@ pub struct RuntimeOptions {
     pub state: DeviceState,
     /// \[**OPTIONAL**\] Set when user wants a custom Pipewire Node Name.
     pub pw_name: Option<String>,
+    /// Cameras the phone reported after the protocol Hello.
+    pub cameras: Option<CameraList>,
     /// Stores the capabilities of the device camera hardware after negotiation.
     pub capabilities: Option<CapabilityList>,
     /// Stores the active format being used while streaming
     /// On hotplug event, if this is set, assume last state to be streaming.
     /// Re-attach to appropriate GStreamer/PW stream
     pub active_format: Option<MediaFormat>,
+}
+
+impl RuntimeOptions {
+    /// A device is "managed" when the user selected it or it is accessory side
+    /// (see `DeviceState::is_accessory_side`). Plain connected devices that nobody
+    /// selected are only tracked in the database, never managed.
+    pub fn is_manageable(&self) -> bool {
+        self.is_selected || self.state.is_accessory_side()
+    }
 }
 
 impl Default for RuntimeOptions {
@@ -35,6 +46,7 @@ impl Default for RuntimeOptions {
             is_selected: false,
             state: DeviceState::Missing,
             pw_name: None,
+            cameras: None,
             capabilities: None,
             active_format: None,
         }

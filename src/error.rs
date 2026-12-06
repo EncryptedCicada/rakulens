@@ -1,4 +1,7 @@
 use thiserror::Error;
+
+// Wire errors live with the shared protocol code so the Android app can use them too.
+pub use rakulens_proto::error::{WireError, WireResult};
 use tokio::sync::oneshot::error::RecvError;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -6,6 +9,7 @@ pub type DiscovererResult<T> = std::result::Result<T, DiscovererError>;
 pub type AoaResult<T> = std::result::Result<T, AoaError>;
 pub type ManagerResult<T> = std::result::Result<T, ManagerError>;
 pub type DatabaseResult<T> = std::result::Result<T, DatabaseError>;
+pub type SessionResult<T> = std::result::Result<T, SessionError>;
 
 /// Meta error variant for the library.
 #[derive(Debug, Error)]
@@ -18,6 +22,12 @@ pub enum Error {
 
     #[error("Manager orchestration error: {0}")]
     Manager(#[from] ManagerError),
+
+    #[error("Wire protocol error: {0}")]
+    Wire(#[from] WireError),
+
+    #[error("Protocol session error: {0}")]
+    Session(#[from] SessionError),
 }
 
 /// Errors from the discovery subsystem
@@ -74,11 +84,16 @@ pub enum AoaError {
     #[error("Bulk endpoint discovery failed: {0}")]
     EndpointDiscoveryFailed(#[source] nusb::Error),
 
+    #[error("Accessory interface lacks bulk endpoints (found IN: {has_in}, OUT: {has_out})")]
+    NoBulkEndpoints { has_in: bool, has_out: bool },
+
+    // NOTE: nusb's buffered reader/writer report failures as `std::io::Error`
+    // (wrapping the underlying `TransferError`).
     #[error("Bulk IN read failed: {0}")]
-    BulkReadFailed(#[source] nusb::transfer::TransferError),
+    BulkReadFailed(#[source] std::io::Error),
 
     #[error("Bulk OUT write failed: {0}")]
-    BulkWriteFailed(#[source] nusb::transfer::TransferError),
+    BulkWriteFailed(#[source] std::io::Error),
 }
 
 /// Errors in manager orchestration routines.
@@ -86,10 +101,55 @@ pub enum AoaError {
 pub enum ManagerError {
     #[error("Device store raised error: {0}")]
     DeviceStoreError(#[from] DatabaseError),
+
+    #[error("Device not registered.")]
+    DeviceNotFound,
+
+    #[error("Device cannot perform '{action}' while in state {state:?}")]
+    InvalidState {
+        state: crate::model::state::DeviceState,
+        action: &'static str,
+    },
+
+    #[error("Device capabilities not yet discovered.")]
+    CapabilitiesNotAvailable,
+
+    #[error("Manager command channel closed. Is the device manager running?")]
+    CommandChannelClosed,
+
+    #[error("Manager dropped the reply channel without responding.")]
+    ResponseDropped,
 }
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
     #[error("Database key space exhausted")]
     KeySpaceExhausted,
+}
+
+/// Reasons a protocol session with a phone ended (see `session`).
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("USB transport failed: {0}")]
+    Transport(#[from] AoaError),
+
+    #[error("Malformed data from phone: {0}")]
+    Wire(#[from] WireError),
+
+    #[error("Phone closed the connection")]
+    EndOfStream,
+
+    /// Usually the Rakulens app isn't installed, or the user hasn't accepted Android's
+    /// "open Rakulens for this accessory?" prompt yet.
+    #[error("No Hello from the phone within {0:?}")]
+    HelloTimeout(std::time::Duration),
+
+    #[error("Phone speaks protocol v{peer_major}.x, host speaks v{host_major}.x")]
+    VersionMismatch { peer_major: u32, host_major: u32 },
+
+    #[error("Phone stopped answering pings (none for {0:?})")]
+    PingTimeout(std::time::Duration),
+
+    #[error("Phone reported error {code}: {detail}")]
+    PeerError { code: i32, detail: String },
 }

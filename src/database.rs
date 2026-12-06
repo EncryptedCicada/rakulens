@@ -1,12 +1,20 @@
 use crate::error::{DatabaseError, DatabaseResult};
 use crate::model::device::DeviceMetadata;
-use crate::model::state::DeviceState;
 use std::collections::HashMap;
 use std::fmt::Display;
 
 /// Cheaply copiable identifier for a registered device.
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DbKey(u32);
+
+impl std::str::FromStr for DbKey {
+    type Err = std::num::ParseIntError;
+
+    /// Parses the same representation `Display` prints. Used by CLI style clients.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.trim().parse::<u32>().map(DbKey)
+    }
+}
 
 impl Display for DbKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -45,6 +53,8 @@ impl DeviceDatabase {
         match self.next_key {
             Some(key) => {
                 self.entries.insert(key, DbValue(item));
+                // Keys are never reused within a session, even after removal.
+                self.increment_next_key();
                 Ok(key)
             }
             None => Err(DatabaseError::KeySpaceExhausted),
@@ -55,15 +65,23 @@ impl DeviceDatabase {
         self.entries.get(key).map(|v| v.0.nusb_id)
     }
 
+    /// Devices the manager should take responsibility for: anything the user selected
+    /// or anything already living in (or moving into) accessory mode.
+    /// See `RuntimeOptions::is_manageable`.
     pub fn get_devices_manageable(&self) -> Vec<DbKey> {
         let mut manageable: Vec<DbKey> = Vec::new();
 
         for (key, value) in &self.entries {
-            if matches!(value.0.runtime_opts.state, DeviceState::ReadyAccessory) {
-                manageable.push(key.clone());
+            if value.0.runtime_opts.is_manageable() {
+                manageable.push(*key);
             }
         }
         manageable
+    }
+
+    /// Iterate over every entry. Used to build listings for clients.
+    pub fn iter(&self) -> impl Iterator<Item = (&DbKey, &DbValue)> {
+        self.entries.iter()
     }
 
     pub fn get(&self, key: &DbKey) -> Option<&DbValue> {
@@ -74,20 +92,34 @@ impl DeviceDatabase {
         self.entries.get_mut(key)
     }
 
-    /// \[**LIMITATION**\]: Device entries without serial number are not matched against
-    /// since fallback identifier may match against other device's fallback ids that were
-    /// connected on the same bus + port chain previously. Instead, this uses pid and vid
-    /// as the fallback identifier.
+    /// Finds an existing entry describing the same physical device as `value`.
+    ///
+    /// Stage 1: Both sides report a serial number and they are equal.
+    ///
+    /// Stage 2: Neither side reports a serial number, the existing entry is `Missing`
+    /// (i.e. waiting on a reconnect) and the fallback identifier (bus + port chain) matches.
+    ///
+    /// \[**LIMITATION**\]: Stage 2 only considers `Missing` entries since fallback identifier
+    /// may match against other device's fallback ids that were connected on the same
+    /// bus + port chain previously. VID/PID is deliberately not used as an identifier since
+    /// two phones of the same model share it.
     ///
     /// Returns `None` if no match is found, `Some(DbKey)` when a match is found.
     pub fn contains_get(&self, value: &DeviceMetadata) -> Option<DbKey> {
         for (db_key, db_item) in self.entries.iter() {
-            if db_item.0.serial == value.serial {
-                return Some(db_key.clone());
-            } else if (db_item.0.vendor_id, db_item.0.product_id)
-                == (value.vendor_id, value.product_id)
-            {
-                return Some(db_key.clone());
+            match (&db_item.0.serial, &value.serial) {
+                (Some(db_serial), Some(new_serial)) => {
+                    if db_serial == new_serial {
+                        return Some(*db_key);
+                    }
+                }
+                (None, None) => {
+                    if db_item.0.runtime_opts.state.is_missing() && db_item.0.id == value.id {
+                        return Some(*db_key);
+                    }
+                }
+                // One side has a serial and the other doesn't: never the same device.
+                _ => {}
             }
         }
 

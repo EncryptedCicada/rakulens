@@ -17,16 +17,12 @@ pub async fn trigger_aoa_mode(
         .await
         .map_err(AoaError::DeviceOpenFailed)?;
 
-    let interface = device
-        .claim_interface(AOA_DEFAULT_INTERFACE)
-        .await
-        .map_err(|e| AoaError::InterfaceClaimFailed {
-            interface: AOA_DEFAULT_INTERFACE,
-            source: e,
-        })?;
-
     // NOTE: This has some limitation on Windows
-    let proto_resp = interface
+    // Control transfers are issued on the device itself instead of a claimed interface.
+    // In normal mode interface 0 is usually MTP and may be held by gvfs/kio, which made
+    // claiming it fail. nusb supports device level control transfers on Linux, macOS and
+    // Android but not on Windows (there an interface must be claimed first).
+    let proto_resp = device
         .control_in(
             ControlIn {
                 control_type: ControlType::Vendor,
@@ -73,7 +69,7 @@ pub async fn trigger_aoa_mode(
             let mut string_bytes = text.as_bytes().to_vec();
             string_bytes.push(0); // Null terminator
 
-            interface
+            device
                 .control_out(
                     ControlOut {
                         control_type: ControlType::Vendor,
@@ -95,7 +91,7 @@ pub async fn trigger_aoa_mode(
     }
 
     info!("Sending AOA ACCESSORY_START command.");
-    interface
+    device
         .control_out(
             ControlOut {
                 control_type: ControlType::Vendor,

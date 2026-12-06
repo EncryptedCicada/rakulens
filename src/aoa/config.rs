@@ -35,7 +35,22 @@ pub struct AccessoryConfig {
     pub serial_number: Option<String>,
 }
 
+/// AOA manufacturer string of the Rakulens Android app.
+///
+/// \[**NOTE**\]: Must match `manufacturer` in the Android app's `accessory_filter.xml`,
+/// otherwise Android won't offer to open the app when the accessory attaches.
+pub const RAKULENS_MANUFACTURER: &str = "Rakulens";
+/// AOA model string of the Rakulens Android app. Same matching rules as above.
+pub const RAKULENS_MODEL: &str = "Rakulens Android";
+
 impl AccessoryConfig {
+    /// AOA configuration identifying the Rakulens host to the Rakulens Android app.
+    pub fn rakulens() -> Self {
+        Self::new(RAKULENS_MANUFACTURER, RAKULENS_MODEL)
+            .with_description("Rakulens USB webcam host")
+            .with_version(env!("CARGO_PKG_VERSION"))
+    }
+
     /// Creates a minimal AOA configuration with essential fields.
     pub fn new(manufacturer: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
