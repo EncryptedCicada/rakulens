@@ -1,5 +1,5 @@
 use crate::model::state::DeviceState;
-use crate::wire::control::{CameraList, CapabilityList, MediaFormat};
+use crate::wire::control::{CameraList, CapabilityList, FormatProposal};
 
 pub struct RuntimeOptions {
     /// Flag determining whether device configuration
@@ -23,7 +23,10 @@ pub struct RuntimeOptions {
     /// Stores the active format being used while streaming
     /// On hotplug event, if this is set, assume last state to be streaming.
     /// Re-attach to appropriate GStreamer/PW stream
-    pub active_format: Option<MediaFormat>,
+    ///
+    /// \[**NOTE**\]: The full committed proposal (codec, resolution, fps, camera, bitrate)
+    /// rather than just the codec, so a resume can re-commit exactly the same format.
+    pub active_format: Option<FormatProposal>,
 }
 
 impl RuntimeOptions {

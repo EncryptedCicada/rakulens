@@ -72,16 +72,26 @@ impl ClientHandle {
             .await?
     }
 
-    /// Negotiates (probe) and locks (commit) a stream format with the phone.
-    ///
-    /// \[**NOTE**\]: Not implemented by the manager yet; currently fails with `ResponseDropped`.
-    pub async fn probe_and_commit(&self, identity: DbKey, proposal: FormatProposal) -> Result<()> {
+    /// Negotiates (probe) and locks (commit) a stream format with the phone, then starts
+    /// streaming. Returns the committed format, which may differ from `proposal` when the
+    /// phone counter-offered.
+    pub async fn probe_and_commit(
+        &self,
+        identity: DbKey,
+        proposal: FormatProposal,
+    ) -> Result<FormatProposal> {
         self.request(|reply| ManagerCommand::ProbeAndCommit {
             identity,
             proposal,
             reply,
         })
         .await?
+    }
+
+    /// Stops streaming. The phone stays connected and can be asked to stream again.
+    pub async fn stop_stream(&self, identity: DbKey) -> Result<()> {
+        self.request(|reply| ManagerCommand::StopStream { identity, reply })
+            .await?
     }
 
     /// Applies live camera controls (zoom, torch, exposure, focus).

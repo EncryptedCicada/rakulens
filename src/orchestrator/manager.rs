@@ -7,12 +7,12 @@ use crate::aoa::driver::AoaBulkDriver;
 use crate::aoa::handshake::trigger_aoa_mode;
 use crate::discoverer::command::DiscovererCommand;
 use crate::discoverer::event::DiscoveryEvent;
-use crate::error::AoaError;
+use crate::error::{AoaError, NegotiationError};
 use crate::model::classify::AndroidLikelihood;
 use crate::model::device::DeviceMetadata;
 use crate::orchestrator::command::DeviceSummary;
 use crate::pipeline;
-use crate::session::{self, SessionConfig, SessionEvent};
+use crate::session::{self, SessionChannels, SessionCommand, SessionConfig, SessionEvent};
 use crate::{
     aoa::config::AccessoryConfig,
     database::{DbKey, DeviceDatabase},
@@ -76,10 +76,20 @@ pub struct InternalRW {
 pub struct SessionsRW {
     pub rx: mpsc::Receiver<SessionEvent>,
     pub tx: mpsc::Sender<SessionEvent>,
-    /// One per running session. Aborting a session drops its USB handles.
-    pub running: HashMap<DbKey, tokio::task::AbortHandle>,
+    /// One per running session.
+    pub running: HashMap<DbKey, SessionHandle>,
     pub config: SessionConfig,
 }
+
+/// Manager's grip on one running session task.
+pub struct SessionHandle {
+    /// Aborting the task drops its USB handles (and its frame channel, ending the pipeline).
+    pub abort: tokio::task::AbortHandle,
+    pub commands: mpsc::Sender<SessionCommand>,
+}
+
+/// Commands queued for a session before the manager reports it busy.
+const SESSION_COMMAND_BUFFER: usize = 4;
 
 /// Attempts at opening the accessory right after it re-enumerated. udev may still be
 /// applying permissions (uaccess) to the fresh device node for a few milliseconds.
@@ -286,7 +296,45 @@ impl DeviceManager {
                 };
                 let _ = reply.send(result.map_err(Into::into));
             }
-            // TODO: [feature] ProbeAndCommit and SetCameraControls need a protocol session.
+            ManagerCommand::ProbeAndCommit {
+                identity,
+                proposal,
+                reply,
+            } => {
+                let Some(handle) = self.live_session(&identity) else {
+                    let _ = reply.send(Err(ManagerError::NoSession.into()));
+                    return Ok(());
+                };
+                let (session_reply, session_result) = oneshot::channel();
+                let command = SessionCommand::ProbeAndCommit {
+                    proposal,
+                    reply: session_reply,
+                };
+                if handle.commands.try_send(command).is_err() {
+                    let _ = reply.send(Err(ManagerError::Negotiation(NegotiationError::Busy).into()));
+                    return Ok(());
+                }
+                // Negotiation takes round trips to the phone; wait for it off the actor loop.
+                // State changes arrive separately as SessionEvent::StreamStarted.
+                tokio::spawn(async move {
+                    let result = session_result
+                        .await
+                        .unwrap_or(Err(NegotiationError::SessionClosed))
+                        .map_err(|e| ManagerError::Negotiation(e).into());
+                    let _ = reply.send(result);
+                });
+            }
+            ManagerCommand::StopStream { identity, reply } => {
+                let result = match self.live_session(&identity) {
+                    Some(handle) => {
+                        let _ = handle.commands.try_send(SessionCommand::StopStream);
+                        Ok(())
+                    }
+                    None => Err(ManagerError::NoSession.into()),
+                };
+                let _ = reply.send(result);
+            }
+            // TODO: [feature] SetCameraControls needs ControlSet support in the session.
             // Until then the reply sender is dropped and clients see `ResponseDropped`.
             _ => {
                 warn!("Command handler unimplemented.")
@@ -666,12 +714,7 @@ impl DeviceManager {
     /// Opening the bulk endpoints and the whole Hello/Ping exchange happen in the spawned
     /// task. Results arrive as `SessionEvent`s on `SessionsRW.rx`.
     fn spawn_session(&mut self, db_key: DbKey) {
-        if self
-            .sessions
-            .running
-            .get(&db_key)
-            .is_some_and(|handle| !handle.is_finished())
-        {
+        if self.live_session(&db_key).is_some() {
             return;
         }
 
@@ -700,6 +743,7 @@ impl DeviceManager {
         });
 
         let (frames_tx, frames_rx) = mpsc::channel(FRAME_BUFFER);
+        let (commands_tx, commands_rx) = mpsc::channel(SESSION_COMMAND_BUFFER);
         // The consumer thread ends by itself once the session drops `frames_tx`.
         if let Err(e) = pipeline::spawn_consumer(db_key, node_name, description, frames_rx) {
             warn!("Couldn't start the video pipeline thread for device db-key {db_key}: {e}");
@@ -723,31 +767,63 @@ impl DeviceManager {
             let reason = match driver {
                 Ok(driver) => {
                     let (reader, writer) = driver.split();
-                    session::run_session(
-                        db_key,
-                        reader,
-                        writer,
-                        link_speed,
-                        config,
-                        events.clone(),
-                        Some(frames_tx),
-                    )
-                    .await
+                    let channels = SessionChannels {
+                        events: events.clone(),
+                        frames: Some(frames_tx),
+                        commands: commands_rx,
+                    };
+                    session::run_session(db_key, reader, writer, link_speed, config, channels)
+                        .await
                 }
                 Err(e) => e.into(),
             };
             let _ = events.send(SessionEvent::Closed { db_key, reason }).await;
         });
 
-        self.sessions.running.insert(db_key, task.abort_handle());
+        self.sessions.running.insert(
+            db_key,
+            SessionHandle {
+                abort: task.abort_handle(),
+                commands: commands_tx,
+            },
+        );
+    }
+
+    /// The device's session, if its task is still running.
+    fn live_session(&self, db_key: &DbKey) -> Option<&SessionHandle> {
+        self.sessions
+            .running
+            .get(db_key)
+            .filter(|handle| !handle.abort.is_finished())
     }
 
     /// Aborts a running session. Its `Closed` event is never sent; the caller already knows.
     fn stop_session(&mut self, db_key: DbKey) {
         if let Some(handle) = self.sessions.running.remove(&db_key) {
-            handle.abort();
+            handle.abort.abort();
             debug!("Stopped protocol session for device db-key {db_key}.");
         }
+    }
+
+    /// Moves a device between `Streaming` (with the committed format) and `ReadyAccessory`.
+    /// Only touches accessory side devices that are still present.
+    fn set_streaming(&mut self, db_key: DbKey, format: Option<crate::wire::control::FormatProposal>) {
+        let Some(item) = self.device_db.get_mut(&db_key) else {
+            return;
+        };
+        let state = &mut item.0.runtime_opts.state;
+        let new_state = match (&format, &*state) {
+            (Some(_), DeviceState::ReadyAccessory | DeviceState::Streaming) => DeviceState::Streaming,
+            (None, DeviceState::Streaming) => DeviceState::ReadyAccessory,
+            // Missing/Connected/...: leave alone.
+            _ => return,
+        };
+        *state = new_state.clone();
+        // NOTE: active_format is kept after a stop on purpose: it's what a resume re-commits.
+        if format.is_some() {
+            item.0.runtime_opts.active_format = format;
+        }
+        let _ = self.state_broadcast_tx.send((db_key, new_state));
     }
 
     /// Stores what a session learned about its phone.
@@ -769,8 +845,17 @@ impl DeviceManager {
                     item.0.runtime_opts.capabilities = Some(capabilities);
                 }
             }
+            SessionEvent::StreamStarted { db_key, format } => {
+                self.set_streaming(db_key, Some(format));
+            }
+            SessionEvent::StreamStopped { db_key } => {
+                self.set_streaming(db_key, None);
+            }
             SessionEvent::Closed { db_key, reason } => {
                 warn!("Protocol session for device db-key {db_key} ended: {reason}");
+                // Device may still be plugged in (e.g. ping timeout): it's no longer streaming.
+                // Unplugs are handled by the disconnect path, which runs first.
+                self.set_streaming(db_key, None);
                 // Never remove a handle that is still running: it may belong to a newer
                 // session started meanwhile. The ending task itself is usually still
                 // finishing this very send, so its handle often stays behind; that's fine,
@@ -779,7 +864,7 @@ impl DeviceManager {
                     .sessions
                     .running
                     .get(&db_key)
-                    .is_some_and(|handle| handle.is_finished())
+                    .is_some_and(|handle| handle.abort.is_finished())
                 {
                     self.sessions.running.remove(&db_key);
                 }

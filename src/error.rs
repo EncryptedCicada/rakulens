@@ -123,6 +123,12 @@ pub enum ManagerError {
 
     #[error("Manager dropped the reply channel without responding.")]
     ResponseDropped,
+
+    #[error("Device has no protocol session (select it and wait for the session to start).")]
+    NoSession,
+
+    #[error("Format negotiation failed: {0}")]
+    Negotiation(#[from] NegotiationError),
 }
 
 #[derive(Debug, Error)]
@@ -186,4 +192,27 @@ pub enum PipelineError {
 
     #[error("Pipeline didn't finish within {0:?}")]
     FinishTimeout(std::time::Duration),
+}
+
+/// Why a format negotiation (probe/commit) asked of a session failed. The session itself
+/// keeps running in every case except `SessionClosed`.
+#[derive(Debug, Error)]
+pub enum NegotiationError {
+    #[error("Session not established yet (no Hello from the phone)")]
+    NotEstablished,
+
+    #[error("Another negotiation is already in progress")]
+    Busy,
+
+    #[error("Phone rejected the request ({code}): {detail}")]
+    Rejected { code: i32, detail: String },
+
+    #[error("Phone can't deliver anything close to the requested format")]
+    NoAchievableFormat,
+
+    #[error("Phone didn't answer within {0:?}")]
+    Timeout(std::time::Duration),
+
+    #[error("Session ended during negotiation")]
+    SessionClosed,
 }

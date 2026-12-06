@@ -15,6 +15,8 @@ use rakulens::client::ClientHandle;
 use rakulens::database::DbKey;
 use rakulens::model::classify::AndroidLikelihood;
 use rakulens::orchestrator::command::DeviceSummary;
+use rakulens::session::describe_format;
+use rakulens::wire::control::{FormatProposal, MediaFormat, Resolution};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
@@ -22,6 +24,9 @@ use tracing_subscriber::EnvFilter;
 
 /// How long a selected device that vanished is kept around waiting to come back.
 const DEFAULT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Format requested by `stream` when none is given.
+const DEFAULT_STREAM_SPEC: (u32, u32, u32) = (1280, 720, 30);
+
 /// Polling interval used by `--auto` while waiting for a candidate device.
 const AUTO_SELECT_POLL: Duration = Duration::from_millis(500);
 
@@ -32,6 +37,9 @@ commands:
   select <key>        switch a device into accessory mode (and keep it selected)
   deselect <key>      drop the selection
   rename <key> <name> set the display name used for the camera node
+  stream <key> [WxH[@fps]] [camera]
+                      negotiate a format and start streaming (default 1280x720@30)
+  stop <key>          stop streaming (phone stays connected)
   help                this text
   quit | exit         leave (Ctrl-D works too)";
 
@@ -109,11 +117,68 @@ async fn main() {
                     println!("error: {e}");
                 }
             }
+            "stream" => {
+                let Some(key) = words.next().and_then(|w| w.parse::<DbKey>().ok()) else {
+                    println!("usage: stream <key> [WxH[@fps]] [camera]");
+                    continue;
+                };
+                let Some(proposal) = parse_stream_args(words) else {
+                    println!("usage: stream <key> [WxH[@fps]] [camera]   e.g. stream 2 1920x1080@30 0");
+                    continue;
+                };
+                println!("negotiating {} ...", describe_format(&proposal));
+                match client.probe_and_commit(key, proposal).await {
+                    Ok(committed) => println!("streaming {}", describe_format(&committed)),
+                    Err(e) => println!("error: {e}"),
+                }
+            }
+            "stop" => {
+                let Some(key) = words.next().and_then(|w| w.parse::<DbKey>().ok()) else {
+                    println!("usage: stop <key>");
+                    continue;
+                };
+                if let Err(e) = client.stop_stream(key).await {
+                    println!("error: {e}");
+                }
+            }
             "help" | "?" => println!("{HELP}"),
             "quit" | "exit" => break,
             other => println!("unknown command '{other}', try 'help'"),
         }
     }
+}
+
+/// Parses `[WxH[@fps]] [camera]` into an H.264 proposal. `None` on malformed input.
+fn parse_stream_args<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<FormatProposal> {
+    let (mut width, mut height, mut fps) = DEFAULT_STREAM_SPEC;
+    let mut camera_id = String::new();
+
+    if let Some(first) = words.next() {
+        if first.contains('x') {
+            let (size, rate) = match first.split_once('@') {
+                Some((size, rate)) => (size, Some(rate)),
+                None => (first, None),
+            };
+            let (w, h) = size.split_once('x')?;
+            width = w.parse().ok()?;
+            height = h.parse().ok()?;
+            if let Some(rate) = rate {
+                fps = rate.parse().ok()?;
+            }
+            camera_id = words.next().unwrap_or_default().to_string();
+        } else {
+            camera_id = first.to_string();
+        }
+    }
+
+    Some(FormatProposal {
+        format: MediaFormat::H264 as i32,
+        resolution: Some(Resolution { width, height }),
+        frame_rate_fps: fps,
+        camera_id,
+        // 0: let the phone pick a bitrate for the format and link.
+        target_bitrate_kbps: 0,
+    })
 }
 
 /// Waits for the first device that is at least `Likely` Android and selects it.
@@ -174,5 +239,39 @@ fn describe(device: &DeviceSummary) -> String {
     match &device.serial {
         Some(serial) => format!("{name} [{serial}]"),
         None => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(input: &str) -> Option<(u32, u32, u32, String)> {
+        parse_stream_args(input.split_whitespace()).map(|p| {
+            let r = p.resolution.unwrap();
+            (r.width, r.height, p.frame_rate_fps, p.camera_id)
+        })
+    }
+
+    #[test]
+    fn defaults_when_nothing_given() {
+        assert_eq!(spec(""), Some((1280, 720, 30, String::new())));
+    }
+
+    #[test]
+    fn size_rate_and_camera() {
+        assert_eq!(spec("1920x1080@60 1"), Some((1920, 1080, 60, "1".into())));
+        assert_eq!(spec("640x480"), Some((640, 480, 30, String::new())));
+    }
+
+    #[test]
+    fn camera_only() {
+        assert_eq!(spec("0"), Some((1280, 720, 30, "0".into())));
+    }
+
+    #[test]
+    fn malformed_size_is_rejected() {
+        assert_eq!(spec("axb"), None);
+        assert_eq!(spec("1920x1080@fast"), None);
     }
 }

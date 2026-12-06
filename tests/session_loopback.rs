@@ -1,7 +1,8 @@
 //! Host session vs. a phone, connected by a Unix socket pair instead of USB.
 //!
-//! * The control tests use the real Android-side transport (`rakulens_android`).
-//! * The media test uses a scripted phone, since the real app can't stream yet.
+//! * Control tests use the real Android-side transport (`rakulens_android`).
+//! * Media/negotiation tests use a scripted phone (a closure answering each control
+//!   message), since the real app can't stream yet.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -9,12 +10,14 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bytes::BytesMut;
-
 use rakulens::database::DbKey;
-use rakulens::error::{AoaError, AoaResult, SessionError};
-use rakulens::session::{MessageSink, SessionConfig, SessionEvent, run_session};
+use rakulens::error::{AoaError, AoaResult, NegotiationError, SessionError};
+use rakulens::session::{
+    MessageSink, SessionChannels, SessionCommand, SessionConfig, SessionEvent, run_session,
+};
 use rakulens::wire::control::{
-    ControlMessage, Hello, MediaFormat, ProtocolVersion, Role, UsbSpeed, control_message::Message,
+    CommitAck, ControlMessage, ErrorCode, ErrorMessage, FormatProposal, Hello, MediaFormat,
+    ProbeResponse, ProtocolVersion, Resolution, Role, UsbSpeed, control_message::Message,
 };
 use rakulens::wire::framing::{
     Channel, EnvelopeDecoder, MediaFlags, MediaHeader, decode_control, encode_control,
@@ -23,8 +26,8 @@ use rakulens::wire::framing::{
 use rakulens::wire::reassembly::AccessUnit;
 use rakulens_android::session::AccessorySession;
 use tokio::io::AsyncWriteExt;
-use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::mpsc;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, oneshot};
 
 /// Socket write half standing in for `AoaWriter`.
 struct SocketSink(OwnedWriteHalf);
@@ -41,11 +44,160 @@ fn fast_config() -> SessionConfig {
         hello_timeout: Duration::from_millis(500),
         ping_interval: Duration::from_millis(20),
         ping_timeout: Duration::from_millis(200),
+        negotiation_timeout: Duration::from_millis(300),
     }
 }
 
-/// Starts the phone side on a blocking thread and returns the host's socket end.
-fn spawn_fake_phone() -> tokio::net::UnixStream {
+/// Everything a test needs to drive one host session.
+struct Harness {
+    session: tokio::task::JoinHandle<SessionError>,
+    events: mpsc::Receiver<SessionEvent>,
+    frames: mpsc::Receiver<AccessUnit>,
+    commands: mpsc::Sender<SessionCommand>,
+}
+
+/// Starts a host session on `stream`.
+fn start_session(stream: tokio::net::UnixStream, config: SessionConfig) -> Harness {
+    let (reader, writer): (OwnedReadHalf, OwnedWriteHalf) = stream.into_split();
+    let (events_tx, events) = mpsc::channel(32);
+    let (frames_tx, frames) = mpsc::channel(32);
+    let (commands, commands_rx) = mpsc::channel(4);
+    let key: DbKey = "7".parse().unwrap();
+
+    let session = tokio::spawn(run_session(
+        key,
+        reader,
+        SocketSink(writer),
+        UsbSpeed::High,
+        config,
+        SessionChannels {
+            events: events_tx,
+            frames: Some(frames_tx),
+            commands: commands_rx,
+        },
+    ));
+    Harness {
+        session,
+        events,
+        frames,
+        commands,
+    }
+}
+
+/// Next session event, failing the test if none arrives within 2 s.
+async fn next_event(rx: &mut mpsc::Receiver<SessionEvent>) -> SessionEvent {
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("no session event within 2 s")
+        .expect("session event channel closed")
+}
+
+/// Asks the session to negotiate `proposal` and waits for the answer.
+async fn negotiate(
+    commands: &mpsc::Sender<SessionCommand>,
+    proposal: FormatProposal,
+) -> Result<FormatProposal, NegotiationError> {
+    let (reply, result) = oneshot::channel();
+    commands
+        .send(SessionCommand::ProbeAndCommit { proposal, reply })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .expect("negotiation answered within 2 s")
+        .expect("session dropped the reply")
+}
+
+fn h264(width: u32, height: u32, fps: u32) -> FormatProposal {
+    FormatProposal {
+        format: MediaFormat::H264 as i32,
+        resolution: Some(Resolution { width, height }),
+        frame_rate_fps: fps,
+        ..Default::default()
+    }
+}
+
+fn wrap(message: Message) -> ControlMessage {
+    ControlMessage {
+        message: Some(message),
+    }
+}
+
+fn accessory_hello() -> ControlMessage {
+    wrap(Message::Hello(Hello {
+        protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
+        role: Role::Accessory as i32,
+        device_id: "Scripted Phone".into(),
+        ..Default::default()
+    }))
+}
+
+/// Encodes control messages into one byte batch for a scripted phone to send.
+fn control_bytes(messages: &[ControlMessage]) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    for message in messages {
+        encode_control(message, &mut out).unwrap();
+    }
+    out.to_vec()
+}
+
+/// One media fragment of a scripted stream.
+fn fragment(out: &mut BytesMut, seq: u16, pts: u64, index: u16, flags: MediaFlags, data: &[u8]) {
+    let header = MediaHeader {
+        seq,
+        flags,
+        pts_ns: pts,
+        format: MediaFormat::H264,
+        fragment_index: index,
+    };
+    encode_media(&header, data, out).unwrap();
+}
+
+/// Phone whose behaviour is a closure: for every control message from the host it returns
+/// the raw bytes to send back (envelopes, possibly several). Pings are answered
+/// automatically so sessions stay alive.
+fn spawn_scripted_phone(
+    mut respond: impl FnMut(Message) -> Vec<u8> + Send + 'static,
+) -> tokio::net::UnixStream {
+    let (host_end, mut phone) = StdUnixStream::pair().unwrap();
+
+    std::thread::spawn(move || {
+        let mut decoder = EnvelopeDecoder::default();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = match phone.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            decoder.push(&buf[..n]);
+            while let Some(envelope) = decoder.next_envelope().unwrap() {
+                if envelope.channel != Channel::Control {
+                    continue;
+                }
+                let Some(message) = decode_control(&envelope.payload).unwrap().message else {
+                    continue;
+                };
+                let reply = match message {
+                    Message::Ping(ping) => {
+                        control_bytes(&[wrap(Message::Pong(rakulens::wire::control::Pong {
+                            nonce: ping.nonce,
+                        }))])
+                    }
+                    other => respond(other),
+                };
+                if !reply.is_empty() && phone.write_all(&reply).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    host_end.set_nonblocking(true).unwrap();
+    tokio::net::UnixStream::from_std(host_end).unwrap()
+}
+
+/// Starts the real Android-side transport on a blocking thread.
+fn spawn_real_phone() -> tokio::net::UnixStream {
     let (host_end, phone_end) = StdUnixStream::pair().unwrap();
     std::thread::spawn(move || {
         let writer = phone_end.try_clone().unwrap();
@@ -58,42 +210,22 @@ fn spawn_fake_phone() -> tokio::net::UnixStream {
     tokio::net::UnixStream::from_std(host_end).unwrap()
 }
 
-/// Next session event, failing the test if none arrives within 2 s.
-async fn next(rx: &mut mpsc::Receiver<SessionEvent>) -> SessionEvent {
-    tokio::time::timeout(Duration::from_secs(2), rx.recv())
-        .await
-        .expect("no session event within 2 s")
-        .expect("session event channel closed")
-}
-
 #[tokio::test]
 async fn session_establishes_and_keeps_pinging() {
-    let (reader, writer) = spawn_fake_phone().into_split();
-    let (events_tx, mut events_rx) = mpsc::channel(16);
-    let key: DbKey = "7".parse().unwrap();
+    let mut h = start_session(spawn_real_phone(), fast_config());
 
-    let session = tokio::spawn(run_session(
-        key,
-        reader,
-        SocketSink(writer),
-        UsbSpeed::High,
-        fast_config(),
-        events_tx,
-        None,
-    ));
-
-    match next(&mut events_rx).await {
+    match next_event(&mut h.events).await {
         SessionEvent::Established { peer, .. } => assert_eq!(peer.device_id, "Loopback Phone"),
         other => panic!("expected Established, got {other:?}"),
     }
-    assert!(matches!(next(&mut events_rx).await, SessionEvent::Cameras { .. }));
-    assert!(matches!(next(&mut events_rx).await, SessionEvent::Capabilities { .. }));
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Cameras { .. }));
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Capabilities { .. }));
 
     // Many ping intervals and well past the ping timeout: the phone keeps answering, so
     // the session must still be alive.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!session.is_finished(), "session ended although the phone answers pings");
-    session.abort();
+    assert!(!h.session.is_finished(), "session ended although the phone answers pings");
+    h.session.abort();
 }
 
 #[tokio::test]
@@ -101,85 +233,120 @@ async fn silent_phone_times_out_waiting_for_hello() {
     // A peer that never answers: like a phone without the Rakulens app opened.
     let (host_end, _phone_end) = StdUnixStream::pair().unwrap();
     host_end.set_nonblocking(true).unwrap();
-    let (reader, writer) = tokio::net::UnixStream::from_std(host_end).unwrap().into_split();
-    let (events_tx, _events_rx) = mpsc::channel(16);
-
-    let reason = run_session(
-        "1".parse().unwrap(),
-        reader,
-        SocketSink(writer),
-        UsbSpeed::High,
+    let h = start_session(
+        tokio::net::UnixStream::from_std(host_end).unwrap(),
         fast_config(),
-        events_tx,
-        None,
-    )
-    .await;
+    );
 
+    let reason = h.session.await.unwrap();
     assert!(matches!(reason, SessionError::HelloTimeout(_)), "got {reason:?}");
 }
 
-/// One media fragment of the scripted stream.
-fn fragment(out: &mut BytesMut, seq: u16, pts: u64, index: u16, flags: MediaFlags, data: &[u8]) {
-    let header = MediaHeader {
-        seq,
-        flags,
-        pts_ns: pts,
-        format: MediaFormat::H264,
-        fragment_index: index,
-    };
-    encode_media(&header, data, out).unwrap();
+#[tokio::test]
+async fn negotiation_rejected_by_real_app_keeps_session_alive() {
+    // The current Android app answers ProbeRequest with NEGOTIATION_FAILED (not implemented).
+    let mut h = start_session(spawn_real_phone(), fast_config());
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
+
+    let result = negotiate(&h.commands, h264(1280, 720, 30)).await;
+    assert!(
+        matches!(&result, Err(NegotiationError::Rejected { code, .. }) if *code == ErrorCode::NegotiationFailed as i32),
+        "got {result:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!h.session.is_finished(), "a rejected negotiation must not end the session");
+    h.session.abort();
 }
 
-/// Phone that answers the host's Hello, plays `script` (raw envelopes), then keeps reading
-/// and reports whether the host ever sent `RequestKeyframe`.
-fn spawn_scripted_phone(
-    script: Vec<u8>,
-) -> (tokio::net::UnixStream, std::sync::mpsc::Receiver<()>) {
-    let (host_end, mut phone) = StdUnixStream::pair().unwrap();
-    let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
+#[tokio::test]
+async fn counter_offer_is_committed_and_frames_flow() {
+    use MediaFlags as F;
+    let mut stream = BytesMut::new();
+    fragment(&mut stream, 0, 0, 0, F::CODEC_CONFIG | F::END_OF_FRAME, b"SPSPPS");
+    fragment(&mut stream, 1, 100, 0, F::KEYFRAME, b"KEY-");
+    fragment(&mut stream, 2, 100, 1, F::END_OF_FRAME, b"FRAME");
+    fragment(&mut stream, 3, 200, 0, F::END_OF_FRAME, b"delta");
+    let stream = stream.to_vec();
 
-    std::thread::spawn(move || {
-        let mut decoder = EnvelopeDecoder::default();
-        let mut buf = [0u8; 4096];
-        let mut answered = false;
-        loop {
-            let n = match phone.read(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
-            };
-            decoder.push(&buf[..n]);
-            while let Some(envelope) = decoder.next_envelope().unwrap() {
-                if envelope.channel != Channel::Control {
-                    continue;
-                }
-                match decode_control(&envelope.payload).unwrap().message {
-                    Some(Message::Hello(_)) if !answered => {
-                        answered = true;
-                        let mut out = BytesMut::new();
-                        let hello = ControlMessage {
-                            message: Some(Message::Hello(Hello {
-                                protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
-                                role: Role::Accessory as i32,
-                                device_id: "Scripted Phone".into(),
-                                ..Default::default()
-                            })),
-                        };
-                        encode_control(&hello, &mut out).unwrap();
-                        out.extend_from_slice(&script);
-                        phone.write_all(&out).unwrap();
-                    }
-                    Some(Message::RequestKeyframe(_)) => {
-                        let _ = keyframe_tx.send(());
-                    }
-                    // Pings are left unanswered; the test ends well before the ping timeout.
-                    _ => {}
-                }
-            }
-        }
+    let phone = spawn_scripted_phone(move |message| match message {
+        Message::Hello(_) => control_bytes(&[accessory_hello()]),
+        // Can't do 1080p: counter-offer 720p.
+        Message::ProbeRequest(_) => control_bytes(&[wrap(Message::ProbeResponse(ProbeResponse {
+            achievable: Some(h264(1280, 720, 30)),
+            accepted: false,
+        }))]),
+        Message::CommitRequest(commit) => control_bytes(&[wrap(Message::CommitAck(CommitAck {
+            committed: commit.proposal,
+        }))]),
+        Message::StreamStart(_) => stream.clone(),
+        _ => Vec::new(),
     });
+    let mut h = start_session(phone, fast_config());
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
 
-    host_end.set_nonblocking(true).unwrap();
-    (tokio::net::UnixStream::from_std(host_end).unwrap(), keyframe_rx)
+    let committed = negotiate(&h.commands, h264(1920, 1080, 30)).await.unwrap();
+    assert_eq!(committed.resolution.unwrap().height, 720, "counter-offer committed");
+    assert!(matches!(
+        next_event(&mut h.events).await,
+        SessionEvent::StreamStarted { .. }
+    ));
+
+    let mut payloads = Vec::new();
+    while payloads.len() < 3 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), h.frames.recv())
+            .await
+            .expect("frame within 2 s")
+            .expect("frame channel open");
+        payloads.push(frame.data.to_vec());
+    }
+    assert_eq!(payloads, [b"SPSPPS".to_vec(), b"KEY-FRAME".to_vec(), b"delta".to_vec()]);
+
+    // Stop: the session reports it and stays up.
+    h.commands.send(SessionCommand::StopStream).await.unwrap();
+    assert!(matches!(
+        next_event(&mut h.events).await,
+        SessionEvent::StreamStopped { .. }
+    ));
+    assert!(!h.session.is_finished());
+    h.session.abort();
+}
+
+#[tokio::test]
+async fn unanswered_probe_times_out_without_ending_session() {
+    let phone = spawn_scripted_phone(|message| match message {
+        Message::Hello(_) => control_bytes(&[accessory_hello()]),
+        // ProbeRequest is ignored.
+        _ => Vec::new(),
+    });
+    let mut h = start_session(phone, fast_config());
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
+
+    let result = negotiate(&h.commands, h264(1280, 720, 30)).await;
+    assert!(matches!(result, Err(NegotiationError::Timeout(_))), "got {result:?}");
+    assert!(!h.session.is_finished());
+    h.session.abort();
+}
+
+#[tokio::test]
+async fn phone_error_outside_negotiation_ends_session() {
+    let phone = spawn_scripted_phone(|message| match message {
+        Message::Hello(_) => control_bytes(&[
+            accessory_hello(),
+            wrap(Message::Error(ErrorMessage {
+                code: ErrorCode::Internal as i32,
+                detail: "camera service died".into(),
+            })),
+        ]),
+        _ => Vec::new(),
+    });
+    let h = start_session(phone, fast_config());
+
+    let reason = tokio::time::timeout(Duration::from_secs(2), h.session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reason, SessionError::PeerError { .. }), "got {reason:?}");
 }
 
 #[tokio::test]
@@ -197,28 +364,27 @@ async fn media_fragments_become_frames_and_loss_requests_a_keyframe() {
     fragment(&mut script, 6, 300, 0, F::END_OF_FRAME, b"delta2");
     fragment(&mut script, 7, 400, 0, F::KEYFRAME | F::END_OF_FRAME, b"KEY2");
     fragment(&mut script, 8, 500, 0, F::END_OF_FRAME, b"delta3");
+    let script = script.to_vec();
 
-    let (stream, keyframe_requests) = spawn_scripted_phone(script.to_vec());
-    let (reader, writer) = stream.into_split();
-    let (events_tx, _events_rx) = mpsc::channel(16);
-    let (frames_tx, mut frames_rx) = mpsc::channel::<AccessUnit>(16);
-
-    let session = tokio::spawn(run_session(
-        "3".parse().unwrap(),
-        reader,
-        SocketSink(writer),
-        UsbSpeed::High,
-        SessionConfig {
-            ping_timeout: Duration::from_secs(5),
-            ..fast_config()
-        },
-        events_tx,
-        Some(frames_tx),
-    ));
+    let (keyframe_tx, keyframe_requests) = std::sync::mpsc::channel();
+    let phone = spawn_scripted_phone(move |message| match message {
+        // Unprompted stream right after Hello (no negotiation needed for this test).
+        Message::Hello(_) => {
+            let mut bytes = control_bytes(&[accessory_hello()]);
+            bytes.extend_from_slice(&script);
+            bytes
+        }
+        Message::RequestKeyframe(_) => {
+            let _ = keyframe_tx.send(());
+            Vec::new()
+        }
+        _ => Vec::new(),
+    });
+    let mut h = start_session(phone, fast_config());
 
     let mut received = Vec::new();
     while received.len() < 5 {
-        let frame = tokio::time::timeout(Duration::from_secs(2), frames_rx.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(2), h.frames.recv())
             .await
             .expect("frame within 2 s")
             .expect("frame channel open");
@@ -238,5 +404,5 @@ async fn media_fragments_become_frames_and_loss_requests_a_keyframe() {
         .recv_timeout(Duration::from_secs(2))
         .expect("host sent RequestKeyframe after the seq gap");
 
-    session.abort();
+    h.session.abort();
 }

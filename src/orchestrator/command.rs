@@ -44,9 +44,17 @@ pub enum ManagerCommand {
         reply: oneshot::Sender<Result<CapabilityList>>,
     },
 
+    /// Negotiates `proposal` with the phone and starts streaming. Replies with the format
+    /// actually committed (the phone may counter-offer something close).
     ProbeAndCommit {
         identity: DbKey,
         proposal: FormatProposal,
+        reply: oneshot::Sender<Result<FormatProposal>>,
+    },
+
+    /// Stops streaming; the protocol session stays up.
+    StopStream {
+        identity: DbKey,
         reply: oneshot::Sender<Result<()>>,
     },
 
