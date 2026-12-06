@@ -1,0 +1,23 @@
+[package]
+name = "rakulens-android"
+version = "0.1.0"
+edition = "2024"
+description = "Rust core of the Rakulens Android app, loaded by the Kotlin shell in android/"
+
+[lib]
+name = "rakulens_android"
+# cdylib: librakulens_android.so packaged into the APK.
+# rlib: lets host-side tests use the accessory logic as a fake phone.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rakulens-proto.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+log = "0.4"
+
+# Only pulled in when building for Android, so desktop builds/tests stay lean.
+[target.'cfg(target_os = "android")'.dependencies]
+# NOTE: Pinned to 0.21; 0.22 reworked the API.
+jni = "0.21"
+android_logger = "0.15"

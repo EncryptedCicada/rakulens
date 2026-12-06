@@ -1,0 +1,144 @@
+package io.encryptedcicada.rakulens
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+
+/**
+ * Foreground service owning the accessory connection. It opens the accessory, hands the file
+ * descriptor to the Rust core, and stops when the accessory detaches or the core's session
+ * ends.
+ */
+class RakulensService : Service() {
+    companion object {
+        private const val TAG = "rakulens"
+        private const val CHANNEL_ID = "rakulens_connection"
+        private const val NOTIFICATION_ID = 1
+        /** How often we check whether the Rust session is still alive. */
+        private const val WATCHDOG_INTERVAL_MS = 1000L
+
+        fun start(context: Context, accessory: UsbAccessory?) {
+            val intent = Intent(context, RakulensService::class.java)
+                .putExtra(UsbManager.EXTRA_ACCESSORY, accessory)
+            context.startForegroundService(intent)
+        }
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var started = false
+
+    // TODO: [feature] Replace polling with a callback from the Rust core.
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (Native.nativeIsRunning()) {
+                handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+            } else {
+                Log.i(TAG, "Session ended, stopping service.")
+                shutdown()
+            }
+        }
+    }
+
+    private val detachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == UsbManager.ACTION_USB_ACCESSORY_DETACHED) {
+                Log.i(TAG, "Accessory detached.")
+                shutdown()
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Rakulens connection", NotificationManager.IMPORTANCE_LOW)
+        )
+        val filter = IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+        // System broadcasts still reach a non-exported receiver.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(detachReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(detachReceiver, filter)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startInForeground()
+        if (started) return START_NOT_STICKY
+
+        val usbManager = getSystemService(UsbManager::class.java)
+        val accessory = accessoryFrom(intent) ?: usbManager.accessoryList?.firstOrNull()
+        if (accessory == null) {
+            Log.w(TAG, "No accessory attached.")
+            shutdown()
+            return START_NOT_STICKY
+        }
+
+        val pfd = usbManager.openAccessory(accessory)
+        if (pfd == null) {
+            Log.w(TAG, "Could not open accessory $accessory.")
+            shutdown()
+            return START_NOT_STICKY
+        }
+
+        // detachFd() hands ownership of the descriptor to the Rust core.
+        started = Native.nativeStart(pfd.detachFd(), "${Build.MANUFACTURER} ${Build.MODEL}")
+        if (!started) {
+            shutdown()
+            return START_NOT_STICKY
+        }
+        handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(watchdog)
+        unregisterReceiver(detachReceiver)
+        Native.nativeStop()
+        super.onDestroy()
+    }
+
+    private fun shutdown() {
+        handler.removeCallbacks(watchdog)
+        Native.nativeStop()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun startInForeground() {
+        val notification = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("Rakulens")
+            .setContentText("Connected to a Rakulens host")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun accessoryFrom(intent: Intent?): UsbAccessory? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
+        }
+}

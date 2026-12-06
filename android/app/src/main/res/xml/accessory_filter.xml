@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Must match the host's AOA strings: rakulens aoa::config::RAKULENS_MANUFACTURER / RAKULENS_MODEL. -->
+<resources>
+    <usb-accessory manufacturer="Rakulens" model="Rakulens Android" />
+</resources>
