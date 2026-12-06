@@ -1,0 +1,15 @@
+[package]
+name = "rakulens-proto"
+version = "0.1.0"
+edition = "2024"
+description = "Rakulens wire protocol: protobuf control messages and bulk-pipe framing, shared by host and Android app"
+
+# NOTE: Keep this crate free of runtimes and platform libraries (no tokio, nusb, jni...).
+# It is compiled for both the Linux host and Android, and stays sans-IO.
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
