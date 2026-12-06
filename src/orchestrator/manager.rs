@@ -698,8 +698,17 @@ impl DeviceManager {
             let reason = match driver {
                 Ok(driver) => {
                     let (reader, writer) = driver.split();
-                    session::run_session(db_key, reader, writer, link_speed, config, events.clone())
-                        .await
+                    // TODO: [feature] Hand frames to the GStreamer -> PipeWire pipeline.
+                    session::run_session(
+                        db_key,
+                        reader,
+                        writer,
+                        link_speed,
+                        config,
+                        events.clone(),
+                        None,
+                    )
+                    .await
                 }
                 Err(e) => e.into(),
             };

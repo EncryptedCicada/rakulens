@@ -7,12 +7,14 @@
 //!    phone's `Hello`. Major versions must match.
 //! 2. Collect `CameraList` / `CapabilityList` and forward them to the manager.
 //! 3. Keep the link alive with `Ping`/`Pong` and answer the phone's pings.
+//! 4. Reassemble media fragments into frames and hand them to the frame consumer (later the
+//!    GStreamer pipeline). Damage, or a consumer that can't keep up, triggers a
+//!    `RequestKeyframe` so decoding recovers quickly.
 //!
 //! Everything the session learns goes back to the manager as `SessionEvent`s; the session
 //! never touches manager state.
 //!
-// TODO: [feature] Probe/commit, StreamStart/Stop and media reassembly are not handled yet.
-// Media envelopes are currently ignored.
+// TODO: [feature] Probe/commit and StreamStart/Stop are not handled yet.
 
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,13 +29,15 @@ use crate::aoa::driver::AoaWriter;
 use crate::database::DbKey;
 use crate::error::{AoaResult, SessionError, SessionResult};
 use crate::wire::control::{
-    CameraList, CapabilityList, ControlMessage, Hello, Ping, Pong, ProtocolVersion, Role, UsbSpeed,
-    control_message::Message,
+    CameraList, CapabilityList, ControlMessage, Hello, Ping, Pong, ProtocolVersion,
+    RequestKeyframe, Role, UsbSpeed, control_message::Message,
 };
 use crate::wire::framing::{
-    Channel, DEFAULT_MAX_PAYLOAD, EnvelopeDecoder, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR,
-    decode_control, encode_control,
+    Channel, DEFAULT_MAX_PAYLOAD, EnvelopeDecoder, MediaHeader, PROTOCOL_VERSION_MAJOR,
+    PROTOCOL_VERSION_MINOR, decode_control, encode_control,
 };
+use crate::wire::reassembly::{AccessUnit, FrameAssembler};
+use tokio::sync::mpsc::error::TrySendError;
 
 /// Largest control message we accept, advertised in our Hello.
 const MAX_CONTROL_MESSAGE_SIZE: u32 = 64 * 1024;
@@ -129,6 +133,10 @@ fn host_hello(link_speed: UsbSpeed) -> ControlMessage {
 
 /// Runs a session to completion over any reader/sink pair and reports through `events`.
 ///
+/// Complete video frames go to `frames`. With `None` they are reassembled and discarded.
+/// The channel should be small (a few frames): a full channel means the consumer is behind,
+/// and the session then drops frames rather than letting latency grow.
+///
 /// Returns why the session ended; the caller turns that into `SessionEvent::Closed`.
 pub async fn run_session<R, W>(
     db_key: DbKey,
@@ -137,12 +145,17 @@ pub async fn run_session<R, W>(
     link_speed: UsbSpeed,
     config: SessionConfig,
     events: mpsc::Sender<SessionEvent>,
+    frames: Option<mpsc::Sender<AccessUnit>>,
 ) -> SessionError
 where
     R: AsyncRead + Unpin + Send,
     W: MessageSink,
 {
-    match drive(db_key, &mut reader, &mut writer, link_speed, config, &events).await {
+    let io = SessionIo {
+        events: &events,
+        frames: frames.as_ref(),
+    };
+    match drive(db_key, &mut reader, &mut writer, link_speed, config, io).await {
         // `drive` only returns through errors; Ok is unreachable by construction.
         Ok(never) => match never {},
         Err(reason) => reason,
@@ -152,13 +165,20 @@ where
 /// Uninhabited type: `drive` loops until something fails.
 enum Never {}
 
+/// Where a session's output goes. Bundled so `drive` doesn't grow an argument per output.
+#[derive(Clone, Copy)]
+struct SessionIo<'a> {
+    events: &'a mpsc::Sender<SessionEvent>,
+    frames: Option<&'a mpsc::Sender<AccessUnit>>,
+}
+
 async fn drive<R, W>(
     db_key: DbKey,
     reader: &mut R,
     writer: &mut W,
     link_speed: UsbSpeed,
     config: SessionConfig,
-    events: &mpsc::Sender<SessionEvent>,
+    io: SessionIo<'_>,
 ) -> SessionResult<Never>
 where
     R: AsyncRead + Unpin + Send,
@@ -167,6 +187,7 @@ where
     let mut out = BytesMut::new();
     let mut decoder = EnvelopeDecoder::default();
     let mut chunk = vec![0u8; READ_CHUNK_SIZE];
+    let mut assembler = FrameAssembler::default();
 
     encode_control(&host_hello(link_speed), &mut out)?;
     writer.send(&out.split()).await?;
@@ -195,14 +216,27 @@ where
                         Channel::Control => {
                             let message = decode_control(&envelope.payload)?;
                             if let Some(reply) =
-                                handle_control(db_key, message, &mut established, &mut last_pong, events).await?
+                                handle_control(db_key, message, &mut established, &mut last_pong, io.events).await?
                             {
                                 encode_control(&reply, &mut out)?;
                                 writer.send(&out.split()).await?;
                             }
                         }
-                        // TODO: [feature] Feed media fragments into the frame reassembler.
-                        Channel::Media => {}
+                        Channel::Media => {
+                            let mut payload = envelope.payload;
+                            let header = MediaHeader::parse(&mut payload)?;
+                            if let Some(frame) = assembler.push(header, payload) {
+                                deliver_frame(db_key, frame, io.frames, &mut assembler);
+                            }
+                            if assembler.take_keyframe_request() {
+                                debug!("[{db_key}] Stream damaged or consumer behind, requesting a keyframe.");
+                                let request = ControlMessage {
+                                    message: Some(Message::RequestKeyframe(RequestKeyframe {})),
+                                };
+                                encode_control(&request, &mut out)?;
+                                writer.send(&out.split()).await?;
+                            }
+                        }
                         // Reserved channels are skipped by design (forward compatibility).
                         Channel::Reserved(id) => debug!("[{db_key}] Skipping envelope on reserved channel 0x{id:02X}."),
                     }
@@ -227,6 +261,31 @@ where
                 writer.send(&out.split()).await?;
             }
         }
+    }
+}
+
+/// Hands a frame to the consumer without ever waiting for it.
+///
+/// \[**NOTE**\]: Waiting here would stall USB reads (and pings) behind a slow decoder, and
+/// latency would pile up. Dropping is the better failure for a live camera; the assembler is
+/// told so it resyncs on the next keyframe.
+fn deliver_frame(
+    db_key: DbKey,
+    frame: AccessUnit,
+    frames: Option<&mpsc::Sender<AccessUnit>>,
+    assembler: &mut FrameAssembler,
+) {
+    let Some(frames) = frames else {
+        return;
+    };
+    match frames.try_send(frame) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            debug!("[{db_key}] Frame consumer is behind, dropping a frame.");
+            assembler.require_keyframe();
+        }
+        // Consumer gone (e.g. pipeline torn down); frames are simply discarded.
+        Err(TrySendError::Closed(_)) => {}
     }
 }
 
