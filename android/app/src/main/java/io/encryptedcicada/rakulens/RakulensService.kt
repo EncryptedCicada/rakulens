@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 
 /**
@@ -39,6 +40,13 @@ class RakulensService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var started = false
+
+    /**
+     * Held for the whole session. Without it the phone suspends once the screen turns off:
+     * the Rust thread stops reading the accessory and the host's writes stall.
+     * NOTE: A partial wake lock only keeps the CPU on; the screen can still turn off.
+     */
+    private var wakeLock: PowerManager.WakeLock? = null
 
     // TODO: [feature] Replace polling with a callback from the Rust core.
     private val watchdog = object : Runnable {
@@ -102,11 +110,13 @@ class RakulensService : Service() {
             shutdown()
             return START_NOT_STICKY
         }
+        acquireWakeLock()
         handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         handler.removeCallbacks(watchdog)
         unregisterReceiver(detachReceiver)
         Native.nativeStop()
@@ -114,10 +124,26 @@ class RakulensService : Service() {
     }
 
     private fun shutdown() {
+        releaseWakeLock()
         handler.removeCallbacks(watchdog)
         Native.nativeStop()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        wakeLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rakulens:session")
+            .apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.takeIf { it.isHeld }?.release()
+        wakeLock = null
     }
 
     private fun startInForeground() {

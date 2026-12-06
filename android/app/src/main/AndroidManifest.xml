@@ -8,6 +8,9 @@
     <!-- Android 14+ only allows a connectedDevice foreground service when the app holds one
          of a list of permissions. This normal (auto-granted) one satisfies that rule. -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Keeps the CPU running while a host is connected, so the session survives the screen
+         turning off (otherwise the phone suspends, stops reading, and the host times out). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- TODO: [feature] Ask for this at runtime (Android 13+) so the notification shows. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
