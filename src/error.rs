@@ -160,6 +160,11 @@ pub enum SessionError {
     #[error("Phone stopped answering pings (none for {0:?})")]
     PingTimeout(std::time::Duration),
 
+    /// A USB write didn't complete: the phone stopped reading the accessory (app frozen or
+    /// killed, phone asleep without a wake lock, ...). Bulk writes otherwise wait forever.
+    #[error("Phone stopped reading (a write didn't complete within {0:?})")]
+    WriteTimeout(std::time::Duration),
+
     #[error("Phone reported error {code}: {detail}")]
     PeerError { code: i32, detail: String },
 }

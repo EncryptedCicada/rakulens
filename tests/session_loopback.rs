@@ -45,6 +45,7 @@ fn fast_config() -> SessionConfig {
         ping_interval: Duration::from_millis(20),
         ping_timeout: Duration::from_millis(200),
         negotiation_timeout: Duration::from_millis(300),
+        write_timeout: Duration::from_millis(200),
     }
 }
 
@@ -405,4 +406,54 @@ async fn media_fragments_become_frames_and_loss_requests_a_keyframe() {
         .expect("host sent RequestKeyframe after the seq gap");
 
     h.session.abort();
+}
+
+/// Socket sink that stops completing writes after `working` successful ones, like a phone
+/// whose app froze: bulk OUT transfers then simply never finish.
+struct StallingSink {
+    inner: SocketSink,
+    working: usize,
+}
+
+impl MessageSink for StallingSink {
+    async fn send(&mut self, bytes: &[u8]) -> AoaResult<()> {
+        if self.working == 0 {
+            return std::future::pending().await;
+        }
+        self.working -= 1;
+        self.inner.send(bytes).await
+    }
+}
+
+#[tokio::test]
+async fn phone_that_stops_reading_ends_session_promptly() {
+    let phone = spawn_scripted_phone(|message| match message {
+        Message::Hello(_) => control_bytes(&[accessory_hello()]),
+        _ => Vec::new(),
+    });
+    let (reader, writer) = phone.into_split();
+    let (events_tx, _events) = mpsc::channel(32);
+    let (_commands, commands_rx) = mpsc::channel(4);
+
+    // Hello goes through, then every write (the first ping) hangs forever.
+    let session = run_session(
+        "4".parse().unwrap(),
+        reader,
+        StallingSink {
+            inner: SocketSink(writer),
+            working: 1,
+        },
+        UsbSpeed::High,
+        fast_config(),
+        SessionChannels {
+            events: events_tx,
+            frames: None,
+            commands: commands_rx,
+        },
+    );
+
+    let reason = tokio::time::timeout(Duration::from_secs(2), session)
+        .await
+        .expect("a stalled write must end the session instead of freezing it");
+    assert!(matches!(reason, SessionError::WriteTimeout(_)), "got {reason:?}");
 }

@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::aoa::driver::AoaWriter;
 use crate::database::DbKey;
@@ -59,6 +59,13 @@ pub struct SessionConfig {
     /// How long the phone may take to answer a ProbeRequest or CommitRequest. Commit can
     /// involve opening the camera and encoder, so this is a few seconds.
     pub negotiation_timeout: Duration,
+    /// How long any write after our Hello may take. A write only stalls when the phone
+    /// stopped reading, and while it stalls the whole session loop (pings, timeouts,
+    /// commands) is stuck, so this must be short.
+    ///
+    /// \[**NOTE**\]: The Hello write itself uses `hello_timeout`: it legitimately waits
+    /// until the Android app opens the accessory.
+    pub write_timeout: Duration,
 }
 
 impl Default for SessionConfig {
@@ -68,6 +75,7 @@ impl Default for SessionConfig {
             ping_interval: Duration::from_secs(1),
             ping_timeout: Duration::from_secs(3),
             negotiation_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -226,7 +234,8 @@ where
     let mut ticker = tokio::time::interval(session.config.ping_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    send(writer, &mut out, vec![host_hello(link_speed)]).await?;
+    let config = session.config;
+    send(writer, &mut out, vec![host_hello(link_speed)], config.hello_timeout).await?;
     debug!("[{}] Hello sent, waiting for the phone's Hello.", session.db_key);
 
     loop {
@@ -262,15 +271,19 @@ where
             _ = ticker.tick() => session.on_tick()?,
         };
 
-        send(writer, &mut out, outgoing).await?;
+        send(writer, &mut out, outgoing, config.write_timeout).await?;
     }
 }
 
-/// Frames and sends `messages` as one write.
+// TODO: [refactor] Move writing into its own task fed by a queue, so a stalled write can't
+// block reading at all (today the write timeout bounds the stall instead).
+
+/// Frames and sends `messages` as one write, failing if it doesn't complete in `timeout`.
 async fn send<W: MessageSink>(
     writer: &mut W,
     out: &mut BytesMut,
     messages: Vec<ControlMessage>,
+    timeout: Duration,
 ) -> SessionResult<()> {
     if messages.is_empty() {
         return Ok(());
@@ -278,7 +291,11 @@ async fn send<W: MessageSink>(
     for message in &messages {
         encode_control(message, out)?;
     }
-    writer.send(&out.split()).await?;
+    // NOTE: nusb's async writes have no timeout of their own; without this a phone that
+    // stops reading freezes the session silently.
+    tokio::time::timeout(timeout, writer.send(&out.split()))
+        .await
+        .map_err(|_| SessionError::WriteTimeout(timeout))??;
     Ok(())
 }
 
@@ -451,7 +468,8 @@ impl HostSession {
                 .await;
             }
             Message::Pong(pong) => {
-                debug!("[{db_key}] Pong {}.", pong.nonce);
+                // Trace, not debug: one per second drowns everything else (and the CLI prompt).
+                trace!("[{db_key}] Pong {}.", pong.nonce);
                 self.last_pong = Instant::now();
             }
             Message::Ping(ping) => {
