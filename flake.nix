@@ -28,10 +28,15 @@
           ffmpeg
           systemd
           gst_all_1.gstreamer
-          # gst_all_1.gst-plugins-base
-          # gst_all_1.gst-plugins-good
-          # gst_all_1.gst-plugins-bad
-          # gst_all_1.gst-libav
+          # appsrc, videoconvert (+ gstreamer-app headers for the crate)
+          gst_all_1.gst-plugins-base
+          gst_all_1.gst-plugins-good
+          # h264parse, va (VA-API hardware decoders)
+          gst_all_1.gst-plugins-bad
+          # avdec_h264 (software fallback decoder)
+          gst_all_1.gst-libav
+          # x264enc: only used to generate H.264 test streams (tests, test_camera example)
+          gst_all_1.gst-plugins-ugly
         ];
 
         buildDeps = with pkgs; [
