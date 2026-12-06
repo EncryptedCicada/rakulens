@@ -11,6 +11,7 @@ use crate::error::AoaError;
 use crate::model::classify::AndroidLikelihood;
 use crate::model::device::DeviceMetadata;
 use crate::orchestrator::command::DeviceSummary;
+use crate::pipeline;
 use crate::session::{self, SessionConfig, SessionEvent};
 use crate::{
     aoa::config::AccessoryConfig,
@@ -84,6 +85,9 @@ pub struct SessionsRW {
 /// applying permissions (uaccess) to the fresh device node for a few milliseconds.
 const SESSION_OPEN_ATTEMPTS: u32 = 5;
 const SESSION_OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// Frames buffered between a session and its pipeline. Small on purpose: a full buffer
+/// means the pipeline is behind, and dropping beats adding latency to a live camera.
+const FRAME_BUFFER: usize = 4;
 
 const DB_VALUE_EXPECT_MSG: &str = "Lookup keys in managed devices map are \
 stored as references of actual keys from database.";
@@ -680,6 +684,27 @@ impl DeviceManager {
         let config = self.sessions.config;
         let events = self.sessions.tx.clone();
 
+        // Stable node name (serial survives reconnects and restarts); the description is
+        // what apps show in their camera list.
+        let node_name = format!(
+            "rakulens.{}",
+            item.0.serial.clone().unwrap_or_else(|| db_key.to_string())
+        );
+        let description = item.0.runtime_opts.pw_name.clone().unwrap_or_else(|| {
+            let product = [item.0.manufacturer.as_deref(), item.0.product.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("Rakulens ({product})")
+        });
+
+        let (frames_tx, frames_rx) = mpsc::channel(FRAME_BUFFER);
+        // The consumer thread ends by itself once the session drops `frames_tx`.
+        if let Err(e) = pipeline::spawn_consumer(db_key, node_name, description, frames_rx) {
+            warn!("Couldn't start the video pipeline thread for device db-key {db_key}: {e}");
+        }
+
         info!("Starting protocol session for device db-key {db_key}.");
         let task = tokio::spawn(async move {
             let mut attempt = 1;
@@ -698,7 +723,6 @@ impl DeviceManager {
             let reason = match driver {
                 Ok(driver) => {
                     let (reader, writer) = driver.split();
-                    // TODO: [feature] Hand frames to the GStreamer -> PipeWire pipeline.
                     session::run_session(
                         db_key,
                         reader,
@@ -706,7 +730,7 @@ impl DeviceManager {
                         link_speed,
                         config,
                         events.clone(),
-                        None,
+                        Some(frames_tx),
                     )
                     .await
                 }

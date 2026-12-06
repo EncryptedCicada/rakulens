@@ -32,10 +32,12 @@ tokio = { version = "1.53.1", features = [
 ] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Video pipeline (D-6): appsrc -> h264parse -> decoder -> pipewiresink.
 gstreamer = "0.25.3"
 rakulens-proto.workspace = true
 # Framing buffers (shared type with rakulens-proto).
 bytes.workspace = true
+gstreamer-app = "0.25"
 
 [dev-dependencies]
 tokio-test = "0.4.5"

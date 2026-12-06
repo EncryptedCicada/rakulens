@@ -10,6 +10,7 @@ pub type AoaResult<T> = std::result::Result<T, AoaError>;
 pub type ManagerResult<T> = std::result::Result<T, ManagerError>;
 pub type DatabaseResult<T> = std::result::Result<T, DatabaseError>;
 pub type SessionResult<T> = std::result::Result<T, SessionError>;
+pub type PipelineResult<T> = std::result::Result<T, PipelineError>;
 
 /// Meta error variant for the library.
 #[derive(Debug, Error)]
@@ -28,6 +29,9 @@ pub enum Error {
 
     #[error("Protocol session error: {0}")]
     Session(#[from] SessionError),
+
+    #[error("Video pipeline error: {0}")]
+    Pipeline(#[from] PipelineError),
 }
 
 /// Errors from the discovery subsystem
@@ -152,4 +156,34 @@ pub enum SessionError {
 
     #[error("Phone reported error {code}: {detail}")]
     PeerError { code: i32, detail: String },
+}
+
+/// Failures of the GStreamer video pipeline (see `pipeline`).
+#[derive(Debug, Error)]
+pub enum PipelineError {
+    #[error("GStreamer failed to initialise: {0}")]
+    Init(#[source] gstreamer::glib::Error),
+
+    /// The plugin providing it isn't installed (see the GStreamer plugin sets in flake.nix).
+    #[error("GStreamer element '{0}' is not available")]
+    MissingElement(&'static str),
+
+    #[error("No usable H.264 decoder (tried: {tried})")]
+    NoDecoder { tried: String },
+
+    #[error("Couldn't link pipeline elements: {0}")]
+    Link(#[source] gstreamer::glib::BoolError),
+
+    #[error("Pipeline refused to change state: {0}")]
+    StateChange(#[from] gstreamer::StateChangeError),
+
+    #[error("Pipeline rejected a frame: {0:?}")]
+    Push(gstreamer::FlowError),
+
+    /// Error message posted on the pipeline bus by one of its elements.
+    #[error("{element}: {message}")]
+    Element { element: String, message: String },
+
+    #[error("Pipeline didn't finish within {0:?}")]
+    FinishTimeout(std::time::Duration),
 }

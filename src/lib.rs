@@ -6,6 +6,7 @@ pub mod discoverer;
 pub mod error;
 pub mod model;
 pub mod orchestrator;
+pub mod pipeline;
 pub mod session;
 pub mod wire;
 

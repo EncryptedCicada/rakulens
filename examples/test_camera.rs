@@ -1,0 +1,77 @@
+//! Publishes a live test pattern as a Rakulens camera, without a phone.
+//!
+//! Generates H.264 the way the phone will (x264enc stands in for MediaCodec), then feeds the
+//! access units through the real `CameraPipeline` into PipeWire. Use it to check the
+//! host half of the video path:
+//!
+//! ```text
+//! nix develop -c cargo run --example test_camera
+//! pw-cli ls Node | grep -A8 rakulens        # node exists, media.class = Video/Source
+//! gst-launch-1.0 pipewiresrc target-object=rakulens.test-pattern ! videoconvert ! autovideosink
+//! ```
+//! Or pick "Rakulens (test pattern)" as a camera in OBS / a browser. Ctrl-C to stop.
+
+use bytes::Bytes;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use rakulens::pipeline::{CameraPipeline, PipelineSink};
+use rakulens::wire::control::MediaFormat;
+use rakulens::wire::reassembly::AccessUnit;
+use tracing_subscriber::EnvFilter;
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    gst::init().expect("GStreamer init");
+
+    let mut camera = CameraPipeline::new(PipelineSink::PipeWire {
+        node_name: "rakulens.test-pattern".into(),
+        description: "Rakulens (test pattern)".into(),
+    })
+    .expect("camera pipeline (are the GStreamer plugins from `nix develop` available?)");
+    println!(
+        "Camera node 'Rakulens (test pattern)' published (decoder: {}). Ctrl-C to stop.",
+        camera.decoder_name()
+    );
+
+    // Stand-in for the phone: live test pattern, encoded like MediaCodec would (zero
+    // latency, a keyframe every second).
+    let encoder = gst::parse::launch(
+        "videotestsrc is-live=true pattern=ball \
+         ! video/x-raw,width=1280,height=720,framerate=30/1 \
+         ! timeoverlay \
+         ! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=30 bitrate=4000 \
+         ! video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline \
+         ! appsink name=out sync=false",
+    )
+    .expect("encoder pipeline (x264enc comes from gst-plugins-ugly)")
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = encoder
+        .by_name("out")
+        .unwrap()
+        .downcast::<gst_app::AppSink>()
+        .unwrap();
+    encoder.set_state(gst::State::Playing).unwrap();
+
+    while let Ok(sample) = sink.pull_sample() {
+        let buffer = sample.buffer().unwrap();
+        let map = buffer.map_readable().unwrap();
+        let unit = AccessUnit {
+            pts_ns: buffer.pts().map(|t| t.nseconds()).unwrap_or_default(),
+            format: MediaFormat::H264,
+            keyframe: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
+            codec_config: false,
+            data: Bytes::copy_from_slice(&map),
+        };
+        if let Err(e) = camera.push(&unit) {
+            eprintln!("camera pipeline failed: {e}");
+            break;
+        }
+    }
+    let _ = encoder.set_state(gst::State::Null);
+}
