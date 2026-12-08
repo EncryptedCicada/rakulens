@@ -6,6 +6,7 @@
 //!  → decoder      best available: vah264dec (VA-API) ... avdec_h264 (software)
 //!  → videoconvert raw format consumers can take
 //!  → queue        small and leaky: drops old decoded frames instead of adding latency
+//!  → identity     drop-allocation: upstream never borrows pipewiresink's buffer pool
 //!  → pipewiresink mode=provide, media.class=Video/Source, media.role=Camera
 //! ```
 //!
@@ -53,6 +54,11 @@ pub enum PipelineSink {
         node_name: String,
         /// What apps show in their camera list (`node.description`).
         description: String,
+        /// \[**OPTIONAL**\] Raw format to offer (GStreamer name, e.g. "NV12", "YUY2").
+        /// `None` lets videoconvert and the consumer negotiate (I420 in practice).
+        // TODO: [feature] Pick the default from the Firefox/OBS investigation (vault
+        // `Planning/Circle Back`), then drop this knob or keep it for odd consumers.
+        raw_format: Option<String>,
     },
     /// Discards frames, counting them. For tests: no PipeWire daemon needed.
     Counting(Arc<AtomicU64>),
@@ -119,17 +125,37 @@ impl CameraPipeline {
         let parser = make("h264parse")?;
         let (decoder_name, decoder) = pick_decoder()?;
         let convert = make("videoconvert")?;
+        // Pins the offered raw format when asked; otherwise a no-op passthrough.
+        let format_filter = make("capsfilter")?;
         let queue = make("queue")?;
         queue.set_property("max-size-buffers", SINK_QUEUE_BUFFERS);
         queue.set_property("max-size-bytes", 0u32);
         queue.set_property("max-size-time", 0u64);
         queue.set_property_from_str("leaky", "downstream");
+        // NOTE: Keeps upstream elements (videoconvert, decoders) from allocating their output
+        // in pipewiresink's buffer pool. In provide mode that pool is empty until a consumer
+        // connects: allocations fail ("failed to dequeue buffer: Broken pipe") and the
+        // stream silently dies, which is why only passthrough I420 used to work. With the
+        // allocation query dropped, pipewiresink copies each frame into a PipeWire buffer
+        // while a consumer is streaming and drops it otherwise.
+        let no_pool = make("identity")?;
+        no_pool.set_property("drop-allocation", true);
 
         let sink = match sink {
             PipelineSink::PipeWire {
                 node_name,
                 description,
+                raw_format,
             } => {
+                if let Some(format) = raw_format {
+                    info!("Offering raw format {format} to PipeWire consumers.");
+                    format_filter.set_property(
+                        "caps",
+                        gst::Caps::builder("video/x-raw")
+                            .field("format", format.as_str())
+                            .build(),
+                    );
+                }
                 let element = make("pipewiresink")?;
                 // "provide": act as a source other apps connect to (a camera), rather than
                 // playing into an existing node.
@@ -167,7 +193,9 @@ impl CameraPipeline {
             &parser,
             &decoder,
             &convert,
+            &format_filter,
             &queue,
+            &no_pool,
             &sink,
         ];
         pipeline.add_many(elements).map_err(PipelineError::Link)?;
@@ -300,6 +328,7 @@ pub fn spawn_consumer(
                     match CameraPipeline::new(PipelineSink::PipeWire {
                         node_name: node_name.clone(),
                         description: description.clone(),
+                        raw_format: None,
                     }) {
                         Ok(p) => {
                             info!(

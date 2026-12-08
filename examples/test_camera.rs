@@ -10,6 +10,10 @@
 //! gst-launch-1.0 pipewiresrc target-object=rakulens.test-pattern ! videoconvert ! autovideosink
 //! ```
 //! Or pick "Rakulens (test pattern)" as a camera in OBS / a browser. Ctrl-C to stop.
+//!
+//! `--format <GST_FORMAT>` pins the raw format offered to consumers (e.g. NV12, YUY2, BGRx),
+//! to find out what Firefox/OBS accept. With `GST_DEBUG=pipewiresink:4` the element logs
+//! consumer-side stream errors it otherwise ignores in provide mode.
 
 use bytes::Bytes;
 use gstreamer as gst;
@@ -28,14 +32,22 @@ fn main() {
         .init();
     gst::init().expect("GStreamer init");
 
+    let args: Vec<String> = std::env::args().collect();
+    let raw_format = args
+        .iter()
+        .position(|a| a == "--format")
+        .and_then(|i| args.get(i + 1).cloned());
+
     let mut camera = CameraPipeline::new(PipelineSink::PipeWire {
         node_name: "rakulens.test-pattern".into(),
         description: "Rakulens (test pattern)".into(),
+        raw_format: raw_format.clone(),
     })
     .expect("camera pipeline (are the GStreamer plugins from `nix develop` available?)");
     println!(
-        "Camera node 'Rakulens (test pattern)' published (decoder: {}). Ctrl-C to stop.",
-        camera.decoder_name()
+        "Camera node 'Rakulens (test pattern)' published (decoder: {}, format: {}). Ctrl-C to stop.",
+        camera.decoder_name(),
+        raw_format.as_deref().unwrap_or("negotiated")
     );
 
     // Stand-in for the phone: live test pattern, encoded like MediaCodec would (zero
