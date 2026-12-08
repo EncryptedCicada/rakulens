@@ -86,6 +86,8 @@ pub struct SessionHandle {
     /// Aborting the task drops its USB handles (and its frame channel, ending the pipeline).
     pub abort: tokio::task::AbortHandle,
     pub commands: mpsc::Sender<SessionCommand>,
+    /// Committed stream format for the session's pipeline thread (`None` = not streaming).
+    pub format: tokio::sync::watch::Sender<Option<crate::wire::control::FormatProposal>>,
 }
 
 /// Commands queued for a session before the manager reports it busy.
@@ -756,8 +758,11 @@ impl DeviceManager {
 
         let (frames_tx, frames_rx) = mpsc::channel(FRAME_BUFFER);
         let (commands_tx, commands_rx) = mpsc::channel(SESSION_COMMAND_BUFFER);
+        let (format_tx, format_rx) = tokio::sync::watch::channel(None);
         // The consumer thread ends by itself once the session drops `frames_tx`.
-        if let Err(e) = pipeline::spawn_consumer(db_key, node_name, description, frames_rx) {
+        if let Err(e) =
+            pipeline::spawn_consumer(db_key, node_name, description, frames_rx, format_rx)
+        {
             warn!("Couldn't start the video pipeline thread for device db-key {db_key}: {e}");
         }
 
@@ -797,6 +802,7 @@ impl DeviceManager {
             SessionHandle {
                 abort: task.abort_handle(),
                 commands: commands_tx,
+                format: format_tx,
             },
         );
     }
@@ -858,9 +864,16 @@ impl DeviceManager {
                 }
             }
             SessionEvent::StreamStarted { db_key, format } => {
+                // The pipeline thread builds (or rebuilds) for this format.
+                if let Some(handle) = self.sessions.running.get(&db_key) {
+                    let _ = handle.format.send(Some(format.clone()));
+                }
                 self.set_streaming(db_key, Some(format));
             }
             SessionEvent::StreamStopped { db_key } => {
+                if let Some(handle) = self.sessions.running.get(&db_key) {
+                    let _ = handle.format.send(None);
+                }
                 self.set_streaming(db_key, None);
             }
             SessionEvent::Closed { db_key, reason } => {

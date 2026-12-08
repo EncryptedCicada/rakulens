@@ -69,7 +69,8 @@ fn every_frame_is_decoded() {
     assert!(units[0].keyframe, "stream starts with a keyframe");
 
     let decoded = Arc::new(AtomicU64::new(0));
-    let mut pipeline = CameraPipeline::new(PipelineSink::Counting(decoded.clone())).unwrap();
+    let mut pipeline =
+        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30)).unwrap();
     for unit in &units {
         pipeline.push(unit).unwrap();
     }
@@ -87,7 +88,8 @@ fn stream_joined_mid_gop_recovers_at_next_keyframe() {
     };
 
     let decoded = Arc::new(AtomicU64::new(0));
-    let mut pipeline = CameraPipeline::new(PipelineSink::Counting(decoded.clone())).unwrap();
+    let mut pipeline =
+        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30)).unwrap();
     // Skip the first keyframe and the 4 deltas after it.
     for unit in &units[5..] {
         let _ = pipeline.push(unit);

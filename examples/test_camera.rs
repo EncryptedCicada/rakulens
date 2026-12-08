@@ -11,15 +11,15 @@
 //! ```
 //! Or pick "Rakulens (test pattern)" as a camera in OBS / a browser. Ctrl-C to stop.
 //!
-//! `--format <GST_FORMAT>` pins the raw format offered to consumers (e.g. NV12, YUY2, BGRx),
-//! to find out what Firefox/OBS accept. With `GST_DEBUG=pipewiresink:4` the element logs
-//! consumer-side stream errors it otherwise ignores in provide mode.
+//! `--format <GST_FORMAT>` overrides the raw format offered to consumers (default YUY2, see
+//! `pipeline::DEFAULT_RAW_FORMAT`; `--format negotiated` lets GStreamer pick). With
+//! `GST_DEBUG=pipewiresink:4` the element logs consumer-side stream errors.
 
 use bytes::Bytes;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use rakulens::pipeline::{CameraPipeline, PipelineSink};
+use rakulens::pipeline::{CameraPipeline, DEFAULT_RAW_FORMAT, PipelineSink};
 use rakulens::wire::control::MediaFormat;
 use rakulens::wire::reassembly::AccessUnit;
 use tracing_subscriber::EnvFilter;
@@ -33,16 +33,24 @@ fn main() {
     gst::init().expect("GStreamer init");
 
     let args: Vec<String> = std::env::args().collect();
-    let raw_format = args
+    let raw_format = match args
         .iter()
         .position(|a| a == "--format")
-        .and_then(|i| args.get(i + 1).cloned());
+        .and_then(|i| args.get(i + 1).cloned())
+    {
+        Some(format) if format == "negotiated" => None,
+        Some(format) => Some(format),
+        None => Some(DEFAULT_RAW_FORMAT.to_string()),
+    };
 
-    let mut camera = CameraPipeline::new(PipelineSink::PipeWire {
-        node_name: "rakulens.test-pattern".into(),
-        description: "Rakulens (test pattern)".into(),
-        raw_format: raw_format.clone(),
-    })
+    let mut camera = CameraPipeline::new(
+        PipelineSink::PipeWire {
+            node_name: "rakulens.test-pattern".into(),
+            description: "Rakulens (test pattern)".into(),
+            raw_format: raw_format.clone(),
+        },
+        Some(30),
+    )
     .expect("camera pipeline (are the GStreamer plugins from `nix develop` available?)");
     println!(
         "Camera node 'Rakulens (test pattern)' published (decoder: {}, format: {}). Ctrl-C to stop.",
