@@ -16,7 +16,9 @@ use rakulens::database::DbKey;
 use rakulens::model::classify::AndroidLikelihood;
 use rakulens::orchestrator::command::DeviceSummary;
 use rakulens::session::describe_format;
-use rakulens::wire::control::{FormatProposal, MediaFormat, Resolution};
+use rakulens::wire::control::{
+    CameraList, CapabilityList, FocusMode, FormatProposal, MediaFormat, Resolution,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
@@ -37,6 +39,7 @@ commands:
   select <key>        switch a device into accessory mode (and keep it selected)
   deselect <key>      drop the selection
   rename <key> <name> set the display name used for the camera node
+  cameras <key>       cameras, sizes and controls the phone reports
   stream <key> [WxH[@fps]] [camera]
                       negotiate a format and start streaming (default 1280x720@30)
   stop <key>          stop streaming (phone stays connected)
@@ -115,6 +118,16 @@ async fn main() {
                 };
                 if let Err(e) = result {
                     println!("error: {e}");
+                }
+            }
+            "cameras" => {
+                let Some(key) = words.next().and_then(|w| w.parse::<DbKey>().ok()) else {
+                    println!("usage: cameras <key>");
+                    continue;
+                };
+                match (client.get_cameras(key).await, client.get_capabilities(key).await) {
+                    (Ok(cameras), Ok(capabilities)) => print_cameras(&cameras, &capabilities),
+                    (Err(e), _) | (_, Err(e)) => println!("error: {e}"),
                 }
             }
             "stream" => {
@@ -203,6 +216,52 @@ async fn auto_select_first(client: ClientHandle) {
             }
         }
         tokio::time::sleep(AUTO_SELECT_POLL).await;
+    }
+}
+
+fn print_cameras(cameras: &CameraList, capabilities: &CapabilityList) {
+    if cameras.cameras.is_empty() {
+        println!("phone reports no usable cameras");
+        return;
+    }
+    for camera in &cameras.cameras {
+        println!(
+            "camera {:>3}  {}  (sensor rotated {}°)",
+            camera.id, camera.label, camera.sensor_orientation_degrees
+        );
+        for entry in capabilities.entries.iter().filter(|e| e.camera_id == camera.id) {
+            let sizes: Vec<String> = entry
+                .supported_resolutions
+                .iter()
+                .map(|r| format!("{}x{}", r.width, r.height))
+                .collect();
+            let fps = entry
+                .frame_rate_range
+                .map(|r| format!("{}-{} fps", r.min_fps, r.max_fps))
+                .unwrap_or_else(|| "fps unknown".into());
+            println!("             {}: {fps}", entry.format().as_str_name().trim_start_matches("MEDIA_FORMAT_"));
+            println!("             sizes: {}", sizes.join(" "));
+        }
+        if let Some(controls) = camera.control_ranges.as_ref() {
+            let focus: Vec<&str> = controls
+                .focus_modes()
+                .map(|m| match m {
+                    FocusMode::Continuous => "continuous",
+                    FocusMode::Auto => "auto",
+                    FocusMode::Manual => "manual",
+                    FocusMode::Unspecified => "?",
+                })
+                .collect();
+            println!(
+                "             zoom {:.1}-{:.1}x, exposure {}..{}, torch {}, focus: {}",
+                controls.zoom_ratio_min,
+                controls.zoom_ratio_max,
+                controls.exposure_compensation_min,
+                controls.exposure_compensation_max,
+                if controls.torch_available { "yes" } else { "no" },
+                if focus.is_empty() { "fixed".to_string() } else { focus.join("/") },
+            );
+        }
     }
 }
 

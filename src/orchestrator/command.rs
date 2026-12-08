@@ -5,7 +5,7 @@ use crate::{
         classify::AndroidLikelihood, device::DeviceMetadata, mode::DeviceMode,
         state::DeviceState,
     },
-    wire::control::{CapabilityList, ControlSet, FormatProposal},
+    wire::control::{CameraList, CapabilityList, ControlSet, FormatProposal},
 };
 use tokio::sync::oneshot;
 
@@ -42,6 +42,12 @@ pub enum ManagerCommand {
     GetCapabilities {
         identity: DbKey,
         reply: oneshot::Sender<Result<CapabilityList>>,
+    },
+
+    /// Cameras the phone reported after the protocol Hello (labels, facing, control ranges).
+    GetCameras {
+        identity: DbKey,
+        reply: oneshot::Sender<Result<CameraList>>,
     },
 
     /// Negotiates `proposal` with the phone and starts streaming. Replies with the format

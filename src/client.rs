@@ -1,7 +1,7 @@
 use crate::database::DbKey;
 use crate::error::{ManagerError, Result};
 use crate::orchestrator::command::{DeviceSummary, ManagerCommand};
-use crate::wire::control::{CapabilityList, ControlSet, FormatProposal};
+use crate::wire::control::{CameraList, CapabilityList, ControlSet, FormatProposal};
 use tokio::sync::{mpsc, oneshot};
 
 /// Handle used by the application layer (CLI, later GUI) to talk to the device manager.
@@ -69,6 +69,13 @@ impl ClientHandle {
     /// Errors with `CapabilitiesNotAvailable` until a session has exchanged them.
     pub async fn get_capabilities(&self, identity: DbKey) -> Result<CapabilityList> {
         self.request(|reply| ManagerCommand::GetCapabilities { identity, reply })
+            .await?
+    }
+
+    /// Cameras reported by the phone after the protocol Hello.
+    /// Errors with `CapabilitiesNotAvailable` until a session has exchanged them.
+    pub async fn get_cameras(&self, identity: DbKey) -> Result<CameraList> {
+        self.request(|reply| ManagerCommand::GetCameras { identity, reply })
             .await?
     }
 

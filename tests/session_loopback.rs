@@ -24,6 +24,7 @@ use rakulens::wire::framing::{
     encode_media,
 };
 use rakulens::wire::reassembly::AccessUnit;
+use rakulens_android::capabilities::PhoneCapabilities;
 use rakulens_android::session::AccessorySession;
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -197,13 +198,36 @@ fn spawn_scripted_phone(
     tokio::net::UnixStream::from_std(host_end).unwrap()
 }
 
+/// A phone with one back camera "0" offering 1280x720 and 640x480 at 15-30 fps.
+fn one_camera_phone() -> PhoneCapabilities {
+    use rakulens::wire::control::{CameraFacing, CameraInfo, CapabilityEntry, FrameRateRange};
+    PhoneCapabilities {
+        cameras: vec![CameraInfo {
+            id: "0".into(),
+            facing: CameraFacing::Back as i32,
+            label: "Back camera (0)".into(),
+            ..Default::default()
+        }],
+        entries: vec![CapabilityEntry {
+            format: MediaFormat::H264 as i32,
+            supported_resolutions: vec![
+                Resolution { width: 1280, height: 720 },
+                Resolution { width: 640, height: 480 },
+            ],
+            frame_rate_range: Some(FrameRateRange { min_fps: 15, max_fps: 30 }),
+            camera_id: "0".into(),
+            ..Default::default()
+        }],
+    }
+}
+
 /// Starts the real Android-side transport on a blocking thread.
-fn spawn_real_phone() -> tokio::net::UnixStream {
+fn spawn_real_phone(capabilities: PhoneCapabilities) -> tokio::net::UnixStream {
     let (host_end, phone_end) = StdUnixStream::pair().unwrap();
     std::thread::spawn(move || {
         let writer = phone_end.try_clone().unwrap();
         let stop = AtomicBool::new(false);
-        let session = AccessorySession::new("Loopback Phone", "test");
+        let session = AccessorySession::new("Loopback Phone", "test", capabilities);
         // Ends when the host side drops its socket.
         let _ = rakulens_android::transport::serve(phone_end, writer, session, &stop);
     });
@@ -213,13 +237,16 @@ fn spawn_real_phone() -> tokio::net::UnixStream {
 
 #[tokio::test]
 async fn session_establishes_and_keeps_pinging() {
-    let mut h = start_session(spawn_real_phone(), fast_config());
+    let mut h = start_session(spawn_real_phone(one_camera_phone()), fast_config());
 
     match next_event(&mut h.events).await {
         SessionEvent::Established { peer, .. } => assert_eq!(peer.device_id, "Loopback Phone"),
         other => panic!("expected Established, got {other:?}"),
     }
-    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Cameras { .. }));
+    match next_event(&mut h.events).await {
+        SessionEvent::Cameras { cameras, .. } => assert_eq!(cameras.cameras[0].label, "Back camera (0)"),
+        other => panic!("expected Cameras, got {other:?}"),
+    }
     assert!(matches!(next_event(&mut h.events).await, SessionEvent::Capabilities { .. }));
 
     // Many ping intervals and well past the ping timeout: the phone keeps answering, so
@@ -244,19 +271,39 @@ async fn silent_phone_times_out_waiting_for_hello() {
 }
 
 #[tokio::test]
-async fn negotiation_rejected_by_real_app_keeps_session_alive() {
-    // The current Android app answers ProbeRequest with NEGOTIATION_FAILED (not implemented).
-    let mut h = start_session(spawn_real_phone(), fast_config());
+async fn real_app_counter_offers_and_commits() {
+    // Host asks for 1080p60 from the default camera; the phone (720p/480p, max 30 fps)
+    // counter-offers 1280x720@30 on camera 0, which the host commits.
+    let mut h = start_session(spawn_real_phone(one_camera_phone()), fast_config());
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
+
+    let committed = negotiate(&h.commands, h264(1920, 1080, 60)).await.unwrap();
+    assert_eq!(committed.camera_id, "0");
+    assert_eq!(committed.resolution, Some(Resolution { width: 1280, height: 720 }));
+    assert_eq!(committed.frame_rate_fps, 30);
+    assert!(committed.target_bitrate_kbps > 0, "phone picked a bitrate");
+
+    // Skip the camera/capability events, then expect the stream start.
+    loop {
+        if let SessionEvent::StreamStarted { format, .. } = next_event(&mut h.events).await {
+            assert_eq!(format, committed);
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!h.session.is_finished());
+    h.session.abort();
+}
+
+#[tokio::test]
+async fn real_app_without_cameras_has_no_achievable_format() {
+    let mut h = start_session(spawn_real_phone(PhoneCapabilities::default()), fast_config());
     assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
 
     let result = negotiate(&h.commands, h264(1280, 720, 30)).await;
-    assert!(
-        matches!(&result, Err(NegotiationError::Rejected { code, .. }) if *code == ErrorCode::NegotiationFailed as i32),
-        "got {result:?}"
-    );
-
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!h.session.is_finished(), "a rejected negotiation must not end the session");
+    assert!(matches!(result, Err(NegotiationError::NoAchievableFormat)), "got {result:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!h.session.is_finished(), "a failed negotiation must not end the session");
     h.session.abort();
 }
 

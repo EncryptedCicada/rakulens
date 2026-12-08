@@ -296,6 +296,18 @@ impl DeviceManager {
                 };
                 let _ = reply.send(result.map_err(Into::into));
             }
+            ManagerCommand::GetCameras { identity, reply } => {
+                let result = match self.device_db.get(&identity) {
+                    Some(item) => item
+                        .0
+                        .runtime_opts
+                        .cameras
+                        .clone()
+                        .ok_or(ManagerError::CapabilitiesNotAvailable),
+                    None => Err(ManagerError::DeviceNotFound),
+                };
+                let _ = reply.send(result.map_err(Into::into));
+            }
             ManagerCommand::ProbeAndCommit {
                 identity,
                 proposal,
