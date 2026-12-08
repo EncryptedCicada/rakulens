@@ -1,5 +1,6 @@
 package io.encryptedcicada.rakulens
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
@@ -54,8 +56,7 @@ class RakulensService : Service() {
             if (Native.nativeIsRunning()) {
                 handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
             } else {
-                Log.i(TAG, "Session ended, stopping service.")
-                shutdown()
+                shutdown("native session ended")
             }
         }
     }
@@ -63,8 +64,7 @@ class RakulensService : Service() {
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == UsbManager.ACTION_USB_ACCESSORY_DETACHED) {
-                Log.i(TAG, "Accessory detached.")
-                shutdown()
+                shutdown("accessory detached")
             }
         }
     }
@@ -92,22 +92,20 @@ class RakulensService : Service() {
         val usbManager = getSystemService(UsbManager::class.java)
         val accessory = accessoryFrom(intent) ?: usbManager.accessoryList?.firstOrNull()
         if (accessory == null) {
-            Log.w(TAG, "No accessory attached.")
-            shutdown()
+            shutdown("no accessory attached")
             return START_NOT_STICKY
         }
 
         val pfd = usbManager.openAccessory(accessory)
         if (pfd == null) {
-            Log.w(TAG, "Could not open accessory $accessory.")
-            shutdown()
+            shutdown("could not open accessory $accessory")
             return START_NOT_STICKY
         }
 
         // detachFd() hands ownership of the descriptor to the Rust core.
         started = Native.nativeStart(pfd.detachFd(), "${Build.MANUFACTURER} ${Build.MODEL}")
         if (!started) {
-            shutdown()
+            shutdown("native session refused to start")
             return START_NOT_STICKY
         }
         acquireWakeLock()
@@ -116,6 +114,7 @@ class RakulensService : Service() {
     }
 
     override fun onDestroy() {
+        Log.i(TAG, "Service destroyed.")
         releaseWakeLock()
         handler.removeCallbacks(watchdog)
         unregisterReceiver(detachReceiver)
@@ -123,7 +122,20 @@ class RakulensService : Service() {
         super.onDestroy()
     }
 
-    private fun shutdown() {
+    /** The user swiped the app away from recents. The service keeps running, but log it. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.i(TAG, "App task removed (swiped away); service keeps running.")
+        super.onTaskRemoved(rootIntent)
+    }
+
+    /** Memory pressure is a common reason vendors kill background apps; log it. */
+    override fun onTrimMemory(level: Int) {
+        Log.w(TAG, "onTrimMemory(level=$level)")
+        super.onTrimMemory(level)
+    }
+
+    private fun shutdown(reason: String) {
+        Log.i(TAG, "Stopping service: $reason")
         releaseWakeLock()
         handler.removeCallbacks(watchdog)
         Native.nativeStop()
@@ -154,7 +166,15 @@ class RakulensService : Service() {
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            // NOTE: Only claim the camera type with the permission granted; Android 14+ throws
+            // a SecurityException otherwise. Without it, streaming fails with PERMISSION_DENIED.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            ) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            startForeground(NOTIFICATION_ID, notification, types)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }

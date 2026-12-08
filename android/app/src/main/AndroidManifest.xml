@@ -10,6 +10,9 @@
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- The camera may only be used from the background by a foreground service of type
+         "camera" (Android 11+), and we stream while the app isn't on screen. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <!-- Android 14+ only allows a connectedDevice foreground service when the app holds one
          of a list of permissions. This normal (auto-granted) one satisfies that rule. -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
@@ -43,6 +46,6 @@
         <service
             android:name=".RakulensService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:foregroundServiceType="connectedDevice|camera" />
     </application>
 </manifest>

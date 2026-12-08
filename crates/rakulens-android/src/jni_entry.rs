@@ -16,6 +16,8 @@ use log::{LevelFilter, error, info, warn};
 
 use crate::camera;
 use crate::capabilities::PhoneCapabilities;
+use crate::media::{MediaBackend, NoMedia};
+use crate::stream::CameraBackend;
 use crate::session::AccessorySession;
 use crate::transport;
 
@@ -33,6 +35,22 @@ fn init_logging() {
             .with_max_level(LevelFilter::Debug)
             .with_tag("rakulens"),
     );
+
+    // NOTE: On Android a panic message goes to stderr, which is discarded: a panicking
+    // session thread would just vanish. Route panics to logcat instead.
+    static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+    PANIC_HOOK.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            let thread = std::thread::current();
+            error!(
+                "PANIC in thread '{}': {panic}\n{}",
+                thread.name().unwrap_or("unnamed"),
+                std::backtrace::Backtrace::force_capture()
+            );
+            default_hook(panic);
+        }));
+    });
 }
 
 /// `Native.nativeStart(fd: Int, deviceName: String): Boolean`
@@ -81,8 +99,19 @@ pub extern "system" fn Java_io_encryptedcicada_rakulens_Native_nativeStart(
                 warn!("Camera enumeration failed, offering no cameras: {e}");
                 PhoneCapabilities::default()
             });
-            let session =
-                AccessorySession::new(device_name, env!("CARGO_PKG_VERSION"), capabilities);
+            let backend: Box<dyn MediaBackend> = match CameraBackend::new() {
+                Ok(backend) => Box::new(backend),
+                Err(e) => {
+                    warn!("Couldn't start the stream thread, streaming disabled: {e}");
+                    Box::new(NoMedia)
+                }
+            };
+            let session = AccessorySession::new(
+                device_name,
+                env!("CARGO_PKG_VERSION"),
+                capabilities,
+                backend,
+            );
             match transport::serve(file, writer, session, &thread_stop) {
                 Ok(()) => info!("Accessory session ended."),
                 Err(e) => warn!("Accessory session failed: {e}"),

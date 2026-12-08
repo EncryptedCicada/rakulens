@@ -5,12 +5,12 @@
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::BytesMut;
 use log::{debug, info};
 use rakulens_proto::error::WireError;
-use rakulens_proto::framing::{Channel, EnvelopeDecoder, decode_control, encode_control};
+use rakulens_proto::framing::{Channel, EnvelopeDecoder, decode_control};
 use thiserror::Error;
 
+use crate::media::SharedWriter;
 use crate::session::AccessorySession;
 
 /// Size of every `read()` on the accessory.
@@ -32,21 +32,36 @@ pub enum ServeError {
 
 /// Runs the session until the host disconnects, an error occurs, or `stop` is set.
 ///
+/// `writer` becomes the session's `SharedWriter`: control replies (this thread) and video
+/// (the media backend's thread) share it. Capture is stopped when this returns.
+///
 /// Returns `Ok(())` on a clean end (end of stream or stop requested).
 ///
 /// \[**NOTE**\]: `read()` blocks, so a stop request is noticed on the next incoming bytes.
 /// The host pings every second while a session is up, so that's at most ~1 s.
 // TODO: [feature] Notice a silently vanished host (no ping for N seconds) without relying
 // on the cable being unplugged.
-pub fn serve<R: Read, W: Write>(
-    mut reader: R,
-    mut writer: W,
+pub fn serve<R: Read, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
     mut session: AccessorySession,
+    stop: &AtomicBool,
+) -> Result<(), ServeError> {
+    let writer = SharedWriter::new(writer);
+    session.attach_writer(writer.clone());
+    let result = serve_loop(reader, &writer, &mut session, stop);
+    session.shutdown();
+    result
+}
+
+fn serve_loop<R: Read>(
+    mut reader: R,
+    writer: &SharedWriter,
+    session: &mut AccessorySession,
     stop: &AtomicBool,
 ) -> Result<(), ServeError> {
     let mut decoder = EnvelopeDecoder::default();
     let mut buf = vec![0u8; ACCESSORY_READ_SIZE];
-    let mut out = BytesMut::new();
 
     info!("Accessory transport started.");
     loop {
@@ -62,13 +77,10 @@ pub fn serve<R: Read, W: Write>(
         }
         decoder.push(&buf[..n]);
 
+        let mut replies = Vec::new();
         while let Some(envelope) = decoder.next_envelope()? {
             match envelope.channel {
-                Channel::Control => {
-                    for reply in session.handle(decode_control(&envelope.payload)?) {
-                        encode_control(&reply, &mut out)?;
-                    }
-                }
+                Channel::Control => replies.extend(session.handle(decode_control(&envelope.payload)?)),
                 // Host never sends media; reserved channels are skipped by design.
                 Channel::Media | Channel::Reserved(_) => {
                     debug!("Skipping envelope on channel {:?}.", envelope.channel)
@@ -78,20 +90,34 @@ pub fn serve<R: Read, W: Write>(
 
         // One write per batch of replies. The kernel splits it into USB packets and ends it
         // with a zero-length packet when needed.
-        if !out.is_empty() {
-            writer.write_all(&out.split())?;
-            writer.flush()?;
-        }
+        writer.send_control(&replies)?;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::BytesMut;
     use rakulens_proto::control::{
         ControlMessage, Hello, Ping, ProtocolVersion, Role, control_message::Message,
     };
+    use rakulens_proto::framing::encode_control;
     use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    /// Writer the test reads back after `serve` consumed (moved) it.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn framed(messages: &[ControlMessage]) -> Vec<u8> {
         let mut out = BytesMut::new();
@@ -115,23 +141,24 @@ mod tests {
                 message: Some(Message::Ping(Ping { nonce: 3 })),
             },
         ]);
-        let mut output = Vec::new();
+        let capture = Capture::default();
         let stop = AtomicBool::new(false);
 
         serve(
             Cursor::new(input),
-            &mut output,
+            capture.clone(),
             AccessorySession::new(
                 "Test Phone",
                 "0.1.0",
                 crate::capabilities::PhoneCapabilities::default(),
+                Box::new(crate::media::NoMedia),
             ),
             &stop,
         )
         .unwrap();
 
         let mut decoder = EnvelopeDecoder::default();
-        decoder.push(&output);
+        decoder.push(&capture.0.lock().unwrap());
         let mut kinds = Vec::new();
         while let Some(envelope) = decoder.next_envelope().unwrap() {
             match decode_control(&envelope.payload).unwrap().message.unwrap() {

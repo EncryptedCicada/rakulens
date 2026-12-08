@@ -23,3 +23,5 @@ jni = "0.21"
 android_logger = "0.15"
 # Raw Camera2 NDK bindings (wrapped safely in src/camera.rs). D-18.
 ndk-sys = "0.6"
+# Safe MediaCodec (H.264 encoder with input surface) and NativeWindow.
+ndk = { version = "0.9", default-features = false, features = ["media", "api-level-28"] }

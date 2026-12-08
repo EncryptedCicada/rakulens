@@ -43,7 +43,7 @@ pub enum CameraError {
     Ndk { call: &'static str, status: i32 },
 }
 
-fn check(call: &'static str, status: camera_status_t) -> Result<(), CameraError> {
+pub(crate) fn check(call: &'static str, status: camera_status_t) -> Result<(), CameraError> {
     if status == camera_status_t::ACAMERA_OK {
         Ok(())
     } else {
@@ -55,10 +55,10 @@ fn check(call: &'static str, status: camera_status_t) -> Result<(), CameraError>
 }
 
 /// Owned `ACameraManager`.
-struct Manager(*mut ACameraManager);
+pub(crate) struct Manager(pub(crate) *mut ACameraManager);
 
 impl Manager {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // SAFETY: plain constructor, no preconditions.
         Self(unsafe { ndk_sys::ACameraManager_create() })
     }
@@ -83,7 +83,7 @@ impl Manager {
         Ok(ids)
     }
 
-    fn characteristics(&self, camera_id: &str) -> Result<Metadata, CameraError> {
+    pub(crate) fn characteristics(&self, camera_id: &str) -> Result<Metadata, CameraError> {
         let id = std::ffi::CString::new(camera_id).expect("camera ids contain no NUL");
         let mut metadata: *mut ACameraMetadata = ptr::null_mut();
         // SAFETY: valid manager and NUL-terminated id; out-pointer to a local.
@@ -118,7 +118,7 @@ impl Drop for IdList {
 }
 
 /// Owned camera characteristics (`ACameraMetadata`).
-struct Metadata(*mut ACameraMetadata);
+pub(crate) struct Metadata(*mut ACameraMetadata);
 
 impl Metadata {
     /// Raw entry for `tag`, or `None` if the device doesn't report it.
@@ -130,14 +130,14 @@ impl Metadata {
         (status == camera_status_t::ACAMERA_OK && entry.count > 0).then_some(entry)
     }
 
-    fn u8s(&self, tag: Tag) -> Vec<u8> {
+    pub(crate) fn u8s(&self, tag: Tag) -> Vec<u8> {
         self.entry(tag)
             // SAFETY: entries of byte type expose `count` u8 values while metadata lives.
             .map(|e| unsafe { std::slice::from_raw_parts(e.data.u8_, e.count as usize) }.to_vec())
             .unwrap_or_default()
     }
 
-    fn i32s(&self, tag: Tag) -> Vec<i32> {
+    pub(crate) fn i32s(&self, tag: Tag) -> Vec<i32> {
         self.entry(tag)
             // SAFETY: entries of int32 type expose `count` i32 values while metadata lives.
             .map(|e| unsafe { std::slice::from_raw_parts(e.data.i32_, e.count as usize) }.to_vec())

@@ -9,6 +9,7 @@ use rakulens_proto::control::{
 use rakulens_proto::framing::{DEFAULT_MAX_PAYLOAD, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR};
 
 use crate::capabilities::{Evaluation, PhoneCapabilities};
+use crate::media::{MediaBackend, SharedWriter};
 
 /// Largest control message we accept, advertised in our Hello.
 const MAX_CONTROL_MESSAGE_SIZE: u32 = 64 * 1024;
@@ -20,16 +21,19 @@ enum State {
     Established,
 }
 
-/// Accessory side session state machine.
+/// Accessory side session state machine. Capture itself is delegated to a `MediaBackend`.
 pub struct AccessorySession {
     state: State,
     /// Human readable phone name sent in Hello, e.g. "OnePlus CPH2653".
     device_name: String,
     app_version: String,
     capabilities: PhoneCapabilities,
-    /// Format locked by the last CommitRequest. Capture/encoding uses it (milestone A3).
+    /// Format locked by the last CommitRequest (the backend is prepared for it).
     committed: Option<FormatProposal>,
     streaming: bool,
+    backend: Box<dyn MediaBackend>,
+    /// Where video goes; set by the transport (`attach_writer`) before any message arrives.
+    writer: Option<SharedWriter>,
 }
 
 impl AccessorySession {
@@ -37,6 +41,7 @@ impl AccessorySession {
         device_name: impl Into<String>,
         app_version: impl Into<String>,
         capabilities: PhoneCapabilities,
+        backend: Box<dyn MediaBackend>,
     ) -> Self {
         Self {
             state: State::AwaitingHello,
@@ -45,7 +50,21 @@ impl AccessorySession {
             capabilities,
             committed: None,
             streaming: false,
+            backend,
+            writer: None,
         }
+    }
+
+    /// Gives the session the write path video should use.
+    pub fn attach_writer(&mut self, writer: SharedWriter) {
+        self.writer = Some(writer);
+    }
+
+    /// Stops any capture; call when the transport ends.
+    pub fn shutdown(&mut self) {
+        self.backend.stop();
+        self.streaming = false;
+        self.committed = None;
     }
 
     /// Whether the host's Hello was accepted.
@@ -85,8 +104,7 @@ impl AccessorySession {
             (State::Established, Message::Hello(host)) => {
                 info!("Host sent a new Hello; restarting the session.");
                 self.state = State::AwaitingHello;
-                self.committed = None;
-                self.streaming = false;
+                self.shutdown();
                 self.on_host_hello(host)
             }
             (State::Established, Message::ProbeRequest(probe)) => {
@@ -95,22 +113,21 @@ impl AccessorySession {
             (State::Established, Message::CommitRequest(commit)) => {
                 vec![self.on_commit(commit.proposal.unwrap_or_default())]
             }
-            (State::Established, Message::StreamStart(_)) => {
-                // TODO: [feature] Start capture -> encoder -> media fragments (milestone A3).
-                warn!("StreamStart received; capture arrives with milestone A3.");
-                self.streaming = true;
-                Vec::new()
-            }
+            (State::Established, Message::StreamStart(_)) => self.on_stream_start(),
             (State::Established, Message::StreamStop(_)) => {
-                self.streaming = false;
+                info!("StreamStop: stopping capture.");
+                self.shutdown();
                 Vec::new()
             }
-            // TODO: [feature] Encoder keyframe requests (A3) and camera controls (A4).
-            // Ignored rather than answered with an error: outside a negotiation the host
-            // treats an error as fatal for the session.
-            (State::Established, Message::RequestKeyframe(_) | Message::ControlSet(_)) => {
+            (State::Established, Message::RequestKeyframe(_)) => {
+                if self.streaming {
+                    self.backend.request_keyframe();
+                }
                 Vec::new()
             }
+            // TODO: [feature] Camera controls (milestone A4). Ignored rather than answered
+            // with an error: outside a negotiation the host treats an error as fatal.
+            (State::Established, Message::ControlSet(_)) => Vec::new(),
             (State::Established, other) => {
                 warn!("Unexpected message from host: {other:?}");
                 Vec::new()
@@ -170,14 +187,19 @@ impl AccessorySession {
     }
 
     /// Commits only what would be accepted as-is (the host commits our counter-offer, so
-    /// anything else means the host and phone disagree).
+    /// anything else means the host and phone disagree). The backend is prepared here, so
+    /// CommitAck means "camera and encoder ready" and failures stay negotiation failures.
     fn on_commit(&mut self, proposal: FormatProposal) -> ControlMessage {
         match self.capabilities.evaluate(&proposal) {
             Evaluation::Accept(committed) => {
+                // Renegotiation while streaming: release the old capture first.
+                self.shutdown();
+                if let Err(e) = self.backend.prepare(&committed) {
+                    warn!("Couldn't prepare {committed:?}: {e:?}");
+                    return error(e.code, &e.detail);
+                }
                 info!("Committed {committed:?}");
                 self.committed = Some(committed.clone());
-                // TODO: [feature] Configure camera + encoder here so CommitAck means "ready"
-                // (milestone A3).
                 wrap(Message::CommitAck(CommitAck {
                     committed: Some(committed),
                 }))
@@ -190,6 +212,37 @@ impl AccessorySession {
                 )
             }
         }
+    }
+}
+
+impl AccessorySession {
+    fn on_stream_start(&mut self) -> Vec<ControlMessage> {
+        if self.committed.is_none() {
+            return vec![error(ErrorCode::ProtocolViolation, "StreamStart before CommitAck")];
+        }
+        let Some(writer) = self.writer.clone() else {
+            warn!("StreamStart without an attached writer; nothing to stream into.");
+            return Vec::new();
+        };
+        match self.backend.start(writer) {
+            Ok(()) => {
+                info!("Streaming started.");
+                self.streaming = true;
+                Vec::new()
+            }
+            // Rare (prepare already opened everything). The host ends the session on this.
+            Err(e) => {
+                warn!("Couldn't start streaming: {e:?}");
+                self.shutdown();
+                vec![error(e.code, &e.detail)]
+            }
+        }
+    }
+}
+
+impl Drop for AccessorySession {
+    fn drop(&mut self) {
+        self.backend.stop();
     }
 }
 
@@ -239,7 +292,12 @@ mod tests {
     }
 
     fn session() -> AccessorySession {
-        AccessorySession::new("Test Phone", "0.1.0", test_capabilities())
+        AccessorySession::new(
+            "Test Phone",
+            "0.1.0",
+            test_capabilities(),
+            Box::new(crate::media::NoMedia),
+        )
     }
 
     fn host_hello(major: u32) -> ControlMessage {
@@ -342,8 +400,48 @@ mod tests {
         assert!(matches!(&replies[0].message, Some(Message::CommitAck(ack)) if ack.committed.as_ref() == Some(&offer)));
         assert_eq!(session.committed(), Some(&offer));
 
+        session.attach_writer(SharedWriter::new(std::io::sink()));
         assert!(session.handle(wrap(Message::StreamStart(StreamStart {}))).is_empty());
         assert!(session.is_streaming());
+    }
+
+    /// Backend whose prepare fails, like a camera held by another app.
+    struct BusyCamera;
+    impl MediaBackend for BusyCamera {
+        fn prepare(&mut self, _: &FormatProposal) -> Result<(), crate::media::BackendError> {
+            Err(crate::media::BackendError::new(ErrorCode::CameraInUse, "camera busy"))
+        }
+        fn start(&mut self, _: SharedWriter) -> Result<(), crate::media::BackendError> {
+            unreachable!("never prepared")
+        }
+        fn stop(&mut self) {}
+        fn request_keyframe(&mut self) {}
+    }
+
+    #[test]
+    fn failed_prepare_refuses_the_commit_with_backend_error() {
+        let mut session =
+            AccessorySession::new("Test Phone", "0.1.0", test_capabilities(), Box::new(BusyCamera));
+        session.handle(host_hello(1));
+        let replies = session.handle(wrap(Message::CommitRequest(CommitRequest {
+            proposal: Some(h264(1280, 720, 30)),
+        })));
+        assert!(matches!(
+            &replies[0].message,
+            Some(Message::Error(e)) if e.code == ErrorCode::CameraInUse as i32
+        ));
+        assert!(session.committed().is_none());
+    }
+
+    #[test]
+    fn stream_start_before_commit_is_a_protocol_violation() {
+        let mut session = session();
+        session.handle(host_hello(1));
+        let replies = session.handle(wrap(Message::StreamStart(StreamStart {})));
+        assert!(matches!(
+            &replies[0].message,
+            Some(Message::Error(e)) if e.code == ErrorCode::ProtocolViolation as i32
+        ));
     }
 
     #[test]
@@ -362,7 +460,12 @@ mod tests {
 
     #[test]
     fn probe_on_phone_without_cameras_has_no_achievable_format() {
-        let mut session = AccessorySession::new("Test Phone", "0.1.0", PhoneCapabilities::default());
+        let mut session = AccessorySession::new(
+            "Test Phone",
+            "0.1.0",
+            PhoneCapabilities::default(),
+            Box::new(crate::media::NoMedia),
+        );
         session.handle(host_hello(1));
         let replies = session.handle(wrap(Message::ProbeRequest(ProbeRequest {
             proposal: Some(h264(1280, 720, 30)),

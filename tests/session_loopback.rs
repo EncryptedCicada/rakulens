@@ -25,6 +25,7 @@ use rakulens::wire::framing::{
 };
 use rakulens::wire::reassembly::AccessUnit;
 use rakulens_android::capabilities::PhoneCapabilities;
+use rakulens_android::media::{MediaBackend, NoMedia, ScriptedFrames};
 use rakulens_android::session::AccessorySession;
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -221,13 +222,21 @@ fn one_camera_phone() -> PhoneCapabilities {
     }
 }
 
-/// Starts the real Android-side transport on a blocking thread.
+/// Starts the real Android-side transport on a blocking thread (control path only).
 fn spawn_real_phone(capabilities: PhoneCapabilities) -> tokio::net::UnixStream {
+    spawn_real_phone_with(capabilities, Box::new(NoMedia))
+}
+
+/// Starts the real Android-side transport with a given media backend.
+fn spawn_real_phone_with(
+    capabilities: PhoneCapabilities,
+    backend: Box<dyn MediaBackend>,
+) -> tokio::net::UnixStream {
     let (host_end, phone_end) = StdUnixStream::pair().unwrap();
     std::thread::spawn(move || {
         let writer = phone_end.try_clone().unwrap();
         let stop = AtomicBool::new(false);
-        let session = AccessorySession::new("Loopback Phone", "test", capabilities);
+        let session = AccessorySession::new("Loopback Phone", "test", capabilities, backend);
         // Ends when the host side drops its socket.
         let _ = rakulens_android::transport::serve(phone_end, writer, session, &stop);
     });
@@ -503,4 +512,38 @@ async fn phone_that_stops_reading_ends_session_promptly() {
         .await
         .expect("a stalled write must end the session instead of freezing it");
     assert!(matches!(reason, SessionError::WriteTimeout(_)), "got {reason:?}");
+}
+
+#[tokio::test]
+async fn real_app_streams_fragmented_frames_after_commit() {
+    // Codec config, a keyframe bigger than one media fragment (256 KiB), then a delta frame,
+    // produced by the real phone transport and fragmenter.
+    let big_keyframe: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+    let frames = vec![
+        (b"SPSPPS".to_vec(), false, true),
+        (big_keyframe.clone(), true, false),
+        (b"delta".to_vec(), false, false),
+    ];
+    let backend = ScriptedFrames::new(frames, Duration::from_millis(5));
+    let mut h = start_session(
+        spawn_real_phone_with(one_camera_phone(), Box::new(backend)),
+        fast_config(),
+    );
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
+
+    negotiate(&h.commands, h264(1280, 720, 30)).await.unwrap();
+
+    let mut received = Vec::new();
+    while received.len() < 3 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), h.frames.recv())
+            .await
+            .expect("frame within 2 s")
+            .expect("frame channel open");
+        received.push(frame);
+    }
+    assert!(received[0].codec_config);
+    assert!(received[1].keyframe);
+    assert_eq!(received[1].data.as_ref(), big_keyframe.as_slice(), "keyframe reassembled intact");
+    assert_eq!(received[2].data.as_ref(), b"delta");
+    h.session.abort();
 }
