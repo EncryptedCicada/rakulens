@@ -1,27 +1,19 @@
-# NOTE: Minimal workspace (D-11, 2026-12-06). The host crate stays at the root; only the
-# shared protocol crate and the Android app live under crates/.
-[workspace]
-members = [".", "crates/rakulens-proto", "crates/rakulens-android"]
-resolver = "3"
-
-[workspace.dependencies]
-bytes = "1.12.1"
-prost = "0.14.4"
-prost-build = "0.14.4"
-thiserror = "2.0.20"
-rakulens-proto = { path = "crates/rakulens-proto" }
-
 [package]
 name = "rakulens"
 version = "0.1.0"
 edition = "2024"
 
+# NOTE: The protobuf schema comes from the `rakulens-proto` git submodule (shared with the
+# Kotlin Android app). Run `git submodule update --init` after cloning.
+
 [dependencies]
+bytes = "1.12.1"
 futures-lite = "2.6.1"
 # NOTE: `tokio` lets nusb run its blocking syscalls (open, claim...) on tokio's blocking
 # thread pool when awaited. Without a runtime feature awaiting them panics.
 nusb = { version = "0.2.7", features = ["tokio"] }
-thiserror.workspace = true
+prost = "0.14.4"
+thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = [
     "rt-multi-thread",
     "sync",
@@ -34,13 +26,12 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Video pipeline (D-6): appsrc -> h264parse -> decoder -> pipewiresink.
 gstreamer = "0.25.3"
-rakulens-proto.workspace = true
-# Framing buffers (shared type with rakulens-proto).
-bytes.workspace = true
 gstreamer-app = "0.25"
 
 [dev-dependencies]
 tokio-test = "0.4.5"
-# Loopback tests run the real phone-side logic against the host session.
-rakulens-android = { path = "crates/rakulens-android" }
+# Loopback tests connect the host session to a scripted phone over a Unix socket pair.
 tokio = { version = "1.53.1", features = ["net"] }
+
+[build-dependencies]
+prost-build = "0.14.4"

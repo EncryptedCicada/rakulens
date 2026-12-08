@@ -1,0 +1,3 @@
+[submodule "rakulens-proto"]
+	path = rakulens-proto
+	url = git@github.com:EncryptedCicada/rakulens-proto.git

@@ -1,5 +1,0 @@
-.gradle/
-build/
-local.properties
-# Built by cargo-ndk from crates/rakulens-android (see app/build.gradle.kts).
-app/src/main/jniLibs/

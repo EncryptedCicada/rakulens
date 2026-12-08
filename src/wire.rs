@@ -1,4 +1,10 @@
-//! Wire protocol, re-exported from the shared `rakulens-proto` crate so host code keeps
-//! using `crate::wire::control` / `crate::wire::framing` / `crate::wire::reassembly`.
+//! Wire protocol (v1): generated control messages, framing and frame reassembly.
+//!
+//! The schema and the byte format live in the `rakulens-proto` submodule (shared with the
+//! Android app); `framing` is tested against its golden vectors.
 
-pub use rakulens_proto::{control, framing, reassembly};
+pub mod control {
+    include!(concat!(env!("OUT_DIR"), "/proto.v1.rs"));
+}
+pub mod framing;
+pub mod reassembly;

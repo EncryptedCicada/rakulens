@@ -1,12 +1,11 @@
-//! Host session vs. a phone, connected by a Unix socket pair instead of USB.
+//! Host session vs. a scripted phone, connected by a Unix socket pair instead of USB.
 //!
-//! * Control tests use the real Android-side transport (`rakulens_android`).
-//! * Media/negotiation tests use a scripted phone (a closure answering each control
-//!   message), since the real app can't stream yet.
+//! The phone is a closure answering each control message with raw envelopes, so tests
+//! script exactly the behaviour they need (the real phone is the Kotlin app, tested
+//! against the same golden vectors in rakulens-proto).
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -16,7 +15,8 @@ use rakulens::session::{
     MessageSink, SessionChannels, SessionCommand, SessionConfig, SessionEvent, run_session,
 };
 use rakulens::wire::control::{
-    CommitAck, ControlMessage, ErrorCode, ErrorMessage, FormatProposal, Hello, MediaFormat,
+    CameraFacing, CameraInfo, CameraList, CapabilityEntry, CapabilityList, CommitAck,
+    ControlMessage, ErrorCode, ErrorMessage, FormatProposal, FrameRateRange, Hello, MediaFormat,
     ProbeResponse, ProtocolVersion, Resolution, Role, UsbSpeed, control_message::Message,
 };
 use rakulens::wire::framing::{
@@ -24,9 +24,6 @@ use rakulens::wire::framing::{
     encode_media,
 };
 use rakulens::wire::reassembly::AccessUnit;
-use rakulens_android::capabilities::PhoneCapabilities;
-use rakulens_android::media::{MediaBackend, NoMedia, ScriptedFrames};
-use rakulens_android::session::AccessorySession;
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
@@ -199,57 +196,63 @@ fn spawn_scripted_phone(
     tokio::net::UnixStream::from_std(host_end).unwrap()
 }
 
-/// A phone with one back camera "0" offering 1280x720 and 640x480 at 15-30 fps.
-fn one_camera_phone() -> PhoneCapabilities {
-    use rakulens::wire::control::{CameraFacing, CameraInfo, CapabilityEntry, FrameRateRange};
-    PhoneCapabilities {
-        cameras: vec![CameraInfo {
-            id: "0".into(),
-            facing: CameraFacing::Back as i32,
-            label: "Back camera (0)".into(),
-            ..Default::default()
-        }],
-        entries: vec![CapabilityEntry {
-            format: MediaFormat::H264 as i32,
-            supported_resolutions: vec![
-                Resolution { width: 1280, height: 720 },
-                Resolution { width: 640, height: 480 },
-            ],
-            frame_rate_range: Some(FrameRateRange { min_fps: 15, max_fps: 30 }),
-            camera_id: "0".into(),
-            ..Default::default()
-        }],
+/// What a one-camera phone reports after Hello: back camera "0", 1280x720 and 640x480,
+/// 15-30 fps.
+fn one_camera_lists() -> Vec<ControlMessage> {
+    vec![
+        wrap(Message::CameraList(CameraList {
+            cameras: vec![CameraInfo {
+                id: "0".into(),
+                facing: CameraFacing::Back as i32,
+                label: "Back camera (0)".into(),
+                ..Default::default()
+            }],
+        })),
+        wrap(Message::CapabilityList(CapabilityList {
+            entries: vec![CapabilityEntry {
+                format: MediaFormat::H264 as i32,
+                supported_resolutions: vec![
+                    Resolution { width: 1280, height: 720 },
+                    Resolution { width: 640, height: 480 },
+                ],
+                frame_rate_range: Some(FrameRateRange { min_fps: 15, max_fps: 30 }),
+                camera_id: "0".into(),
+                ..Default::default()
+            }],
+        })),
+    ]
+}
+
+/// Encodes `data` as one frame split into fragments of at most `max` bytes, like the phone's
+/// fragmenter. `seq` continues from and advances the given counter.
+fn fragmented_frame(seq: &mut u16, pts: u64, flags: MediaFlags, data: &[u8], max: usize) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    let chunks: Vec<&[u8]> = data.chunks(max).collect();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let mut fragment_flags = flags;
+        if index == chunks.len() - 1 {
+            fragment_flags = fragment_flags | MediaFlags::END_OF_FRAME;
+        }
+        fragment(&mut out, *seq, pts, index as u16, fragment_flags, chunk);
+        *seq = seq.wrapping_add(1);
     }
-}
-
-/// Starts the real Android-side transport on a blocking thread (control path only).
-fn spawn_real_phone(capabilities: PhoneCapabilities) -> tokio::net::UnixStream {
-    spawn_real_phone_with(capabilities, Box::new(NoMedia))
-}
-
-/// Starts the real Android-side transport with a given media backend.
-fn spawn_real_phone_with(
-    capabilities: PhoneCapabilities,
-    backend: Box<dyn MediaBackend>,
-) -> tokio::net::UnixStream {
-    let (host_end, phone_end) = StdUnixStream::pair().unwrap();
-    std::thread::spawn(move || {
-        let writer = phone_end.try_clone().unwrap();
-        let stop = AtomicBool::new(false);
-        let session = AccessorySession::new("Loopback Phone", "test", capabilities, backend);
-        // Ends when the host side drops its socket.
-        let _ = rakulens_android::transport::serve(phone_end, writer, session, &stop);
-    });
-    host_end.set_nonblocking(true).unwrap();
-    tokio::net::UnixStream::from_std(host_end).unwrap()
+    out.to_vec()
 }
 
 #[tokio::test]
 async fn session_establishes_and_keeps_pinging() {
-    let mut h = start_session(spawn_real_phone(one_camera_phone()), fast_config());
+    let phone = spawn_scripted_phone(|message| match message {
+        Message::Hello(_) => {
+            let mut replies = vec![accessory_hello()];
+            replies.extend(one_camera_lists());
+            control_bytes(&replies)
+        }
+        _ => Vec::new(),
+    });
+    let mut h = start_session(phone, fast_config());
 
     match next_event(&mut h.events).await {
-        SessionEvent::Established { peer, .. } => assert_eq!(peer.device_id, "Loopback Phone"),
+        SessionEvent::Established { peer, .. } => assert_eq!(peer.device_id, "Scripted Phone"),
         other => panic!("expected Established, got {other:?}"),
     }
     match next_event(&mut h.events).await {
@@ -280,33 +283,17 @@ async fn silent_phone_times_out_waiting_for_hello() {
 }
 
 #[tokio::test]
-async fn real_app_counter_offers_and_commits() {
-    // Host asks for 1080p60 from the default camera; the phone (720p/480p, max 30 fps)
-    // counter-offers 1280x720@30 on camera 0, which the host commits.
-    let mut h = start_session(spawn_real_phone(one_camera_phone()), fast_config());
-    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
-
-    let committed = negotiate(&h.commands, h264(1920, 1080, 60)).await.unwrap();
-    assert_eq!(committed.camera_id, "0");
-    assert_eq!(committed.resolution, Some(Resolution { width: 1280, height: 720 }));
-    assert_eq!(committed.frame_rate_fps, 30);
-    assert!(committed.target_bitrate_kbps > 0, "phone picked a bitrate");
-
-    // Skip the camera/capability events, then expect the stream start.
-    loop {
-        if let SessionEvent::StreamStarted { format, .. } = next_event(&mut h.events).await {
-            assert_eq!(format, committed);
-            break;
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!h.session.is_finished());
-    h.session.abort();
-}
-
-#[tokio::test]
-async fn real_app_without_cameras_has_no_achievable_format() {
-    let mut h = start_session(spawn_real_phone(PhoneCapabilities::default()), fast_config());
+async fn phone_without_achievable_format_fails_negotiation_only() {
+    let phone = spawn_scripted_phone(|message| match message {
+        Message::Hello(_) => control_bytes(&[accessory_hello()]),
+        // "Nothing close is possible" (e.g. no cameras): no achievable format.
+        Message::ProbeRequest(_) => control_bytes(&[wrap(Message::ProbeResponse(ProbeResponse {
+            achievable: None,
+            accepted: false,
+        }))]),
+        _ => Vec::new(),
+    });
+    let mut h = start_session(phone, fast_config());
     assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
 
     let result = negotiate(&h.commands, h264(1280, 720, 30)).await;
@@ -515,22 +502,30 @@ async fn phone_that_stops_reading_ends_session_promptly() {
 }
 
 #[tokio::test]
-async fn real_app_streams_fragmented_frames_after_commit() {
-    // Codec config, a keyframe bigger than one media fragment (256 KiB), then a delta frame,
-    // produced by the real phone transport and fragmenter.
+async fn large_keyframe_fragmented_like_the_phone_is_reassembled() {
+    // The phone splits frames into fragments of at most 256 KiB of payload; a 300 KiB
+    // keyframe spans two.
+    const PHONE_FRAGMENT_DATA: usize = 256 * 1024 - 16;
     let big_keyframe: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
-    let frames = vec![
-        (b"SPSPPS".to_vec(), false, true),
-        (big_keyframe.clone(), true, false),
-        (b"delta".to_vec(), false, false),
-    ];
-    let backend = ScriptedFrames::new(frames, Duration::from_millis(5));
-    let mut h = start_session(
-        spawn_real_phone_with(one_camera_phone(), Box::new(backend)),
-        fast_config(),
-    );
-    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
+    let mut seq = 0u16;
+    let mut stream = fragmented_frame(&mut seq, 0, MediaFlags::CODEC_CONFIG, b"SPSPPS", PHONE_FRAGMENT_DATA);
+    stream.extend(fragmented_frame(&mut seq, 33, MediaFlags::KEYFRAME, &big_keyframe, PHONE_FRAGMENT_DATA));
+    stream.extend(fragmented_frame(&mut seq, 66, MediaFlags::default(), b"delta", PHONE_FRAGMENT_DATA));
 
+    let phone = spawn_scripted_phone(move |message| match message {
+        Message::Hello(_) => control_bytes(&[accessory_hello()]),
+        Message::ProbeRequest(probe) => control_bytes(&[wrap(Message::ProbeResponse(ProbeResponse {
+            achievable: probe.proposal,
+            accepted: true,
+        }))]),
+        Message::CommitRequest(commit) => control_bytes(&[wrap(Message::CommitAck(CommitAck {
+            committed: commit.proposal,
+        }))]),
+        Message::StreamStart(_) => stream.clone(),
+        _ => Vec::new(),
+    });
+    let mut h = start_session(phone, fast_config());
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
     negotiate(&h.commands, h264(1280, 720, 30)).await.unwrap();
 
     let mut received = Vec::new();

@@ -31,7 +31,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use prost::Message;
 
 use crate::error::{WireError, WireResult};
-use crate::control::{ControlMessage, MediaFormat};
+use crate::wire::control::{ControlMessage, MediaFormat};
 
 /// Major protocol version sent in Hello. Bump on breaking framing/semantic changes.
 pub const PROTOCOL_VERSION_MAJOR: u32 = 1;
@@ -303,7 +303,7 @@ impl EnvelopeDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{Ping, control_message};
+    use crate::wire::control::{Ping, control_message};
 
     fn ping(nonce: u64) -> ControlMessage {
         ControlMessage {
@@ -311,26 +311,23 @@ mod tests {
         }
     }
 
-    // Golden bytes: these are what both peers must produce. If one changes, the
-    // protocol changed.
+    // Golden vectors from the rakulens-proto submodule, shared with the Android app. If one of
+    // these tests fails, the protocol changed (see rakulens-proto/testdata/README.md).
 
     /// Ping{nonce: 1} on the control channel.
-    /// Protobuf: field 9 (ping), wire type 2 -> tag 0x4A, length 2, then Ping's
-    /// field 1 varint -> tag 0x08, value 0x01.
-    const GOLDEN_PING: [u8; 9] = [0x00, 0x04, 0x00, 0x00, 0x00, 0x4A, 0x02, 0x08, 0x01];
+    const GOLDEN_PING: &[u8] = include_bytes!("../../rakulens-proto/testdata/control_ping.bin");
 
     /// Media envelope: seq 0x0102, flags END_OF_FRAME|KEYFRAME, pts 0x0807060504030201,
-    /// H.264, fragment 5, data [AA BB]. Payload length = 16 + 2 = 18 (0x12).
-    const GOLDEN_MEDIA: [u8; 23] = [
-        0x01, 0x12, 0x00, 0x00, 0x00, // envelope: media, len 18
-        0x02, 0x01, // seq
-        0x03, 0x00, // flags
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // pts_ns
-        0x01, // fmt = H264
-        0x00, // reserved
-        0x05, 0x00, // fragment index
-        0xAA, 0xBB, // data
-    ];
+    /// H.264, fragment 5, data [AA BB].
+    const GOLDEN_MEDIA: &[u8] =
+        include_bytes!("../../rakulens-proto/testdata/media_single_fragment.bin");
+
+    /// One keyframe "KEY-FRAME" in two fragments (seq 7 and 8, pts 1000).
+    const GOLDEN_TWO_FRAGMENTS: &[u8] =
+        include_bytes!("../../rakulens-proto/testdata/media_two_fragments.bin");
+
+    /// Reserved channel 0x02, payload [FF].
+    const GOLDEN_RESERVED: &[u8] = include_bytes!("../../rakulens-proto/testdata/reserved_channel.bin");
 
     fn golden_media_header() -> MediaHeader {
         MediaHeader {
@@ -346,13 +343,13 @@ mod tests {
     fn control_encodes_to_golden_bytes() {
         let mut out = BytesMut::new();
         encode_control(&ping(1), &mut out).unwrap();
-        assert_eq!(&out[..], &GOLDEN_PING);
+        assert_eq!(&out[..], GOLDEN_PING);
     }
 
     #[test]
     fn control_round_trips_through_decoder() {
         let mut decoder = EnvelopeDecoder::default();
-        decoder.push(&GOLDEN_PING);
+        decoder.push(GOLDEN_PING);
         let envelope = decoder.next_envelope().unwrap().unwrap();
         assert_eq!(envelope.channel, Channel::Control);
         assert_eq!(decode_control(&envelope.payload).unwrap(), ping(1));
@@ -363,13 +360,13 @@ mod tests {
     fn media_encodes_to_golden_bytes() {
         let mut out = BytesMut::new();
         encode_media(&golden_media_header(), &[0xAA, 0xBB], &mut out).unwrap();
-        assert_eq!(&out[..], &GOLDEN_MEDIA);
+        assert_eq!(&out[..], GOLDEN_MEDIA);
     }
 
     #[test]
     fn media_header_parses_and_leaves_data() {
         let mut decoder = EnvelopeDecoder::default();
-        decoder.push(&GOLDEN_MEDIA);
+        decoder.push(GOLDEN_MEDIA);
         let mut payload = decoder.next_envelope().unwrap().unwrap().payload;
         let header = MediaHeader::parse(&mut payload).unwrap();
         assert_eq!(header, golden_media_header());
@@ -393,7 +390,7 @@ mod tests {
     fn decoder_splits_coalesced_envelopes() {
         let mut decoder = EnvelopeDecoder::default();
         let mut stream = GOLDEN_PING.to_vec();
-        stream.extend_from_slice(&GOLDEN_MEDIA);
+        stream.extend_from_slice(GOLDEN_MEDIA);
         decoder.push(&stream);
         assert_eq!(decoder.next_envelope().unwrap().unwrap().channel, Channel::Control);
         assert_eq!(decoder.next_envelope().unwrap().unwrap().channel, Channel::Media);
@@ -402,9 +399,28 @@ mod tests {
     }
 
     #[test]
+    fn two_fragment_vector_reassembles_into_one_keyframe() {
+        use crate::wire::reassembly::FrameAssembler;
+
+        let mut decoder = EnvelopeDecoder::default();
+        decoder.push(GOLDEN_TWO_FRAGMENTS);
+        let mut assembler = FrameAssembler::default();
+        let mut frames = Vec::new();
+        while let Some(envelope) = decoder.next_envelope().unwrap() {
+            let mut payload = envelope.payload;
+            let header = MediaHeader::parse(&mut payload).unwrap();
+            frames.extend(assembler.push(header, payload));
+        }
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].keyframe);
+        assert_eq!(frames[0].pts_ns, 1000);
+        assert_eq!(&frames[0].data[..], b"KEY-FRAME");
+    }
+
+    #[test]
     fn reserved_channel_passes_through() {
         let mut decoder = EnvelopeDecoder::default();
-        decoder.push(&[0x02, 0x01, 0x00, 0x00, 0x00, 0xFF]);
+        decoder.push(GOLDEN_RESERVED);
         let envelope = decoder.next_envelope().unwrap().unwrap();
         assert_eq!(envelope.channel, Channel::Reserved(0x02));
         assert_eq!(&envelope.payload[..], &[0xFF]);

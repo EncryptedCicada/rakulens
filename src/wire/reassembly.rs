@@ -14,8 +14,8 @@
 
 use bytes::{Bytes, BytesMut};
 
-use crate::control::MediaFormat;
-use crate::framing::{MediaFlags, MediaHeader};
+use crate::wire::control::MediaFormat;
+use crate::wire::framing::{MediaFlags, MediaHeader};
 
 /// Largest frame we're willing to assemble (16 MiB). Far above any realistic H.264 frame;
 /// it only exists so a broken stream that never sets `END_OF_FRAME` can't eat all memory.
