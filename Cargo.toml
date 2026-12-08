@@ -21,6 +21,8 @@ tokio = { version = "1.53.1", features = [
     "macros",
     "io-util",
     "io-std",
+    # Ctrl-C handling in the CLI (stop streams before exiting).
+    "signal",
 ] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

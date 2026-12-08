@@ -14,12 +14,12 @@ use rakulens::aoa::config::AccessoryConfig;
 use rakulens::client::ClientHandle;
 use rakulens::database::DbKey;
 use rakulens::model::classify::AndroidLikelihood;
+use rakulens::model::state::DeviceState;
 use rakulens::orchestrator::command::DeviceSummary;
 use rakulens::session::describe_format;
 use rakulens::wire::control::{
     CameraList, CapabilityList, FocusMode, FormatProposal, MediaFormat, Resolution,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
@@ -31,6 +31,9 @@ const DEFAULT_STREAM_SPEC: (u32, u32, u32) = (1280, 720, 30);
 
 /// Polling interval used by `--auto` while waiting for a candidate device.
 const AUTO_SELECT_POLL: Duration = Duration::from_millis(500);
+
+/// How long to wait for phones to acknowledge StreamStop when the CLI exits.
+const SHUTDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 const HELP: &str = "\
 commands:
@@ -78,12 +81,20 @@ async fn main() {
 
     println!("{HELP}");
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut lines = spawn_stdin_reader();
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            // EOF (Ctrl-D) or a broken stdin both end the prompt.
-            Ok(None) | Err(_) => break,
+        let line = tokio::select! {
+            line = lines.recv() => match line {
+                Some(line) => line,
+                // EOF (Ctrl-D) or a broken stdin both end the prompt.
+                None => break,
+            },
+            // Without this, Ctrl-C kills the process and the phone keeps capturing until
+            // its host-silence watchdog fires.
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                break;
+            }
         };
 
         let mut words = line.split_whitespace();
@@ -158,6 +169,56 @@ async fn main() {
             "quit" | "exit" => break,
             other => println!("unknown command '{other}', try 'help'"),
         }
+    }
+
+    stop_all_streams(&client).await;
+}
+
+/// Reads stdin lines on a plain thread and forwards them.
+///
+/// \[**NOTE**\]: Not `tokio::io::stdin()`: its read runs on tokio's blocking pool, and the
+/// runtime waits for that read to finish before it can shut down, so Ctrl-C would hang until
+/// Enter is pressed. A detached thread just ends with the process.
+fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Tells every streaming phone to stop, so cameras turn off when the CLI exits.
+///
+/// \[**LIMITATION**\]: A crash or `kill -9` skips this; the phone's host-silence watchdog
+/// covers that case.
+async fn stop_all_streams(client: &ClientHandle) {
+    let Ok(devices) = client.list_devices(true).await else {
+        return;
+    };
+    let streaming: Vec<DbKey> = devices
+        .iter()
+        .filter(|d| d.state == DeviceState::Streaming)
+        .map(|d| d.key)
+        .collect();
+    if streaming.is_empty() {
+        return;
+    }
+
+    println!("stopping {} stream(s) ...", streaming.len());
+    let stops = async {
+        for key in streaming {
+            if let Err(e) = client.stop_stream(key).await {
+                warn!("Couldn't stop the stream of device {key}: {e}");
+            }
+        }
+    };
+    if tokio::time::timeout(SHUTDOWN_STOP_TIMEOUT, stops).await.is_err() {
+        warn!("Phones didn't confirm StreamStop in time; exiting anyway.");
     }
 }
 
