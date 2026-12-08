@@ -121,7 +121,11 @@ mod tests {
         serve(
             Cursor::new(input),
             &mut output,
-            AccessorySession::new("Test Phone", "0.1.0"),
+            AccessorySession::new(
+                "Test Phone",
+                "0.1.0",
+                crate::capabilities::PhoneCapabilities::default(),
+            ),
             &stop,
         )
         .unwrap();

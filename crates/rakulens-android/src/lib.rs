@@ -6,12 +6,19 @@
 //!
 //! * `transport`: blocking read/write loop on the accessory file descriptor.
 //! * `session`: the accessory side of the Wire Protocol v1 conversation (sans-IO).
+//! * `capabilities`: what the phone can stream and how host proposals are judged.
+//! * `camera` (Android only): camera enumeration via the Camera2 NDK; `metadata` holds its
+//!   platform-independent parsing.
 //!
-//! Status: milestone A1 (Hello + Ping/Pong). Cameras, capabilities and streaming come in
-//! A2/A3 (see the vault note `Planning/Android App Plan`).
+//! Status: milestone A2 (real cameras, capabilities and probe/commit). Capture and encoding
+//! come in A3 (see the vault note `Planning/Android App Plan`).
 
+pub mod capabilities;
+pub mod metadata;
 pub mod session;
 pub mod transport;
 
+#[cfg(target_os = "android")]
+pub mod camera;
 #[cfg(target_os = "android")]
 mod jni_entry;

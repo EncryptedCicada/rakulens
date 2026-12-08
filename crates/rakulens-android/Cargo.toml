@@ -21,3 +21,5 @@ log = "0.4"
 # NOTE: Pinned to 0.21; 0.22 reworked the API.
 jni = "0.21"
 android_logger = "0.15"
+# Raw Camera2 NDK bindings (wrapped safely in src/camera.rs). D-18.
+ndk-sys = "0.6"

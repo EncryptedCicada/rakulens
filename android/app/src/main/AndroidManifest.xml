@@ -2,6 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-feature android:name="android.hardware.usb.accessory" android:required="true" />
+    <!-- Not required: the app still installs (and talks to the host) on camera-less devices. -->
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+    <!-- Opening a camera needs it (capture, milestone A3). Listing cameras doesn't. -->
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />

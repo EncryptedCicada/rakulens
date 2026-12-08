@@ -14,6 +14,8 @@ use jni::objects::{JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint};
 use log::{LevelFilter, error, info, warn};
 
+use crate::camera;
+use crate::capabilities::PhoneCapabilities;
 use crate::session::AccessorySession;
 use crate::transport;
 
@@ -74,7 +76,13 @@ pub extern "system" fn Java_io_encryptedcicada_rakulens_Native_nativeStart(
     let spawned = std::thread::Builder::new()
         .name("rakulens-accessory".into())
         .spawn(move || {
-            let session = AccessorySession::new(device_name, env!("CARGO_PKG_VERSION"));
+            // Enumerate on the session thread: the camera service can take a moment.
+            let capabilities = camera::enumerate().unwrap_or_else(|e| {
+                warn!("Camera enumeration failed, offering no cameras: {e}");
+                PhoneCapabilities::default()
+            });
+            let session =
+                AccessorySession::new(device_name, env!("CARGO_PKG_VERSION"), capabilities);
             match transport::serve(file, writer, session, &thread_stop) {
                 Ok(()) => info!("Accessory session ended."),
                 Err(e) => warn!("Accessory session failed: {e}"),
