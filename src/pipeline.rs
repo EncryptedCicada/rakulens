@@ -187,6 +187,9 @@ impl CameraPipeline {
                     gst::Structure::builder("props")
                         .field("media.class", "Video/Source")
                         .field("media.role", "Camera")
+                        // Icon apps may show next to the camera (installed from
+                        // data/icons/hicolor/scalable/apps/).
+                        .field("media.icon-name", "io.encryptedcicada.rakulens")
                         .field("node.name", node_name.as_str())
                         .field("node.description", description.as_str())
                         .build(),

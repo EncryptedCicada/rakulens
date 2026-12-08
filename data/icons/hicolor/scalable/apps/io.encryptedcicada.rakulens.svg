@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="512"
+     height="512"
+     viewBox="0 0 512 512">
+
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#191B25"/>
+      <stop offset="100%" stop-color="#10121A"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="512" height="512" rx="108"
+        fill="url(#background)"/>
+
+  <!-- Camera lens -->
+  <circle cx="130" cy="250" r="69" fill="#F4F4F7"/>
+  <circle cx="130" cy="250" r="52" fill="#191B25"/>
+  <circle cx="130" cy="250" r="39" fill="#252733"/>
+
+  <!-- Lens reflections -->
+  <path d="M105 255 A26 26 0 0 1 132 223"
+        fill="none"
+        stroke="#A9AEC5"
+        stroke-width="11"
+        stroke-linecap="round"/>
+
+  <circle cx="147" cy="263" r="7"
+          fill="#A9AEC5"/>
+
+  <!-- Connection -->
+  <rect x="211" y="240" width="81" height="20"
+        rx="10" fill="#65D957"/>
+
+  <!-- Host laptop screen -->
+  <rect x="307" y="188" width="153" height="104"
+        rx="13"
+        fill="none"
+        stroke="#F4F4F7"
+        stroke-width="13"/>
+
+  <!-- Laptop base -->
+  <path d="M294 306 H473
+           Q480 306 476 315
+           Q470 330 456 330
+           H310
+           Q296 330 290 315
+           Q286 306 294 306 Z"
+        fill="#F4F4F7"/>
+
+</svg>
