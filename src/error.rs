@@ -166,6 +166,10 @@ pub enum SessionError {
 
     #[error("Phone reported error {code}: {detail}")]
     PeerError { code: i32, detail: String },
+
+    /// Not a failure: the host ended the session (e.g. the device was deselected).
+    #[error("Session closed by the host")]
+    Shutdown,
 }
 
 /// Failures of the GStreamer video pipeline (see `pipeline`).

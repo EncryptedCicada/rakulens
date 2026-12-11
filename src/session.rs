@@ -95,6 +95,9 @@ pub enum SessionCommand {
     },
     /// Stop streaming (the session stays up).
     StopStream,
+    /// Stop streaming if needed (the phone gets StreamStop, so its camera turns off at once)
+    /// and end the session with `SessionError::Shutdown`.
+    Shutdown,
 }
 
 /// What a session reports back to the device manager.
@@ -278,6 +281,9 @@ where
         };
 
         send(writer, &mut out, outgoing, config.write_timeout).await?;
+        if session.shutting_down {
+            return Err(SessionError::Shutdown);
+        }
     }
 }
 
@@ -334,6 +340,8 @@ struct HostSession {
     ping_nonce: u64,
     negotiation: Negotiation,
     assembler: FrameAssembler,
+    /// Set by `SessionCommand::Shutdown`: end once the pending messages are sent.
+    shutting_down: bool,
 }
 
 impl HostSession {
@@ -354,6 +362,7 @@ impl HostSession {
             ping_nonce: 0,
             negotiation: Negotiation::Idle,
             assembler: FrameAssembler::default(),
+            shutting_down: false,
         }
     }
 
@@ -416,6 +425,12 @@ impl HostSession {
                 vec![wrap(Message::ProbeRequest(ProbeRequest {
                     proposal: Some(proposal),
                 }))]
+            }
+            SessionCommand::Shutdown => {
+                debug!("[{}] Closing the session.", self.db_key);
+                self.shutting_down = true;
+                // Same as StopStream when streaming; nothing to send otherwise.
+                Box::pin(self.on_command(SessionCommand::StopStream)).await
             }
             SessionCommand::StopStream => {
                 let Negotiation::Streaming(format) = &self.negotiation else {

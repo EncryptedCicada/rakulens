@@ -9,7 +9,7 @@ use crate::aoa::driver::AoaBulkDriver;
 use crate::aoa::handshake::trigger_aoa_mode;
 use crate::discoverer::command::DiscovererCommand;
 use crate::discoverer::event::DiscoveryEvent;
-use crate::error::{AoaError, NegotiationError};
+use crate::error::{AoaError, NegotiationError, SessionError};
 use crate::model::classify::AndroidLikelihood;
 use crate::model::device::DeviceMetadata;
 use crate::orchestrator::command::DeviceSummary;
@@ -259,7 +259,7 @@ impl DeviceManager {
                     if !item.0.runtime_opts.is_manageable() {
                         self.managed_device.remove(&identity);
                     }
-                    self.stop_session(identity);
+                    self.close_session(identity);
                     let _ = reply.send(Ok(()));
                 } else {
                     let _ = reply.send(Err(ManagerError::DeviceNotFound.into()));
@@ -845,7 +845,27 @@ impl DeviceManager {
             .filter(|handle| !handle.abort.is_finished())
     }
 
-    /// Aborts a running session. Its `Closed` event is never sent; the caller already knows.
+    /// Ends a session whose phone is still connected: the session sends StreamStop (so the
+    /// camera turns off at once rather than after the phone's silence watchdog) and exits.
+    /// The device leaves `Streaming` right away.
+    ///
+    /// \[**NOTE**\]: The session's `Closed` event arrives later (reason `Shutdown`); the handle
+    /// is already gone by then, so a session started meanwhile is left alone.
+    fn close_session(&mut self, db_key: DbKey) {
+        if let Some(handle) = self.sessions.running.remove(&db_key) {
+            // Can't queue the request (session busy or already ending): abort instead. The
+            // phone then stops on its own once the host goes quiet.
+            if handle.commands.try_send(SessionCommand::Shutdown).is_err() {
+                handle.abort.abort();
+            }
+            debug!("Closing protocol session for device db-key {db_key}.");
+        }
+        self.set_streaming(db_key, None);
+    }
+
+    /// Aborts a running session, for devices that are gone (unplugged, dropped): there's no
+    /// phone to say goodbye to. Its `Closed` event is never sent; the caller already knows,
+    /// and the disconnect path sets the device state.
     fn stop_session(&mut self, db_key: DbKey) {
         if let Some(handle) = self.sessions.running.remove(&db_key) {
             handle.abort.abort();
@@ -922,10 +942,16 @@ impl DeviceManager {
                 self.set_streaming(db_key, None);
             }
             SessionEvent::Closed { db_key, reason } => {
-                warn!("Protocol session for device db-key {db_key} ended: {reason}");
-                // Device may still be plugged in (e.g. ping timeout): it's no longer streaming.
-                // Unplugs are handled by the disconnect path, which runs first.
-                self.set_streaming(db_key, None);
+                if matches!(reason, SessionError::Shutdown) {
+                    // close_session already updated the state; a session started since (e.g.
+                    // a quick re-select) must not be marked as stopped by this old one.
+                    debug!("Protocol session for device db-key {db_key} closed.");
+                } else {
+                    warn!("Protocol session for device db-key {db_key} ended: {reason}");
+                    // Device may still be plugged in (e.g. ping timeout): it's no longer
+                    // streaming. Unplugs are handled by the disconnect path, which runs first.
+                    self.set_streaming(db_key, None);
+                }
                 // Never remove a handle that is still running: it may belong to a newer
                 // session started meanwhile. The ending task itself is usually still
                 // finishing this very send, so its handle often stays behind; that's fine,

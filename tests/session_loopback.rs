@@ -4,6 +4,8 @@
 //! script exactly the behaviour they need (the real phone is the Kotlin app, tested
 //! against the same golden vectors in rakulens-proto).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::time::Duration;
@@ -548,4 +550,46 @@ async fn large_keyframe_fragmented_like_the_phone_is_reassembled() {
     assert_eq!(received[1].data.as_ref(), big_keyframe.as_slice(), "keyframe reassembled intact");
     assert_eq!(received[2].data.as_ref(), b"delta");
     h.session.abort();
+}
+
+#[tokio::test]
+async fn shutdown_stops_the_stream_and_ends_the_session() {
+    let saw_stream_stop = Arc::new(AtomicBool::new(false));
+    let seen = saw_stream_stop.clone();
+    let phone = spawn_scripted_phone(move |message| match message {
+        Message::Hello(_) => control_bytes(&[accessory_hello()]),
+        Message::ProbeRequest(probe) => control_bytes(&[wrap(Message::ProbeResponse(ProbeResponse {
+            achievable: probe.proposal,
+            accepted: true,
+        }))]),
+        Message::CommitRequest(commit) => control_bytes(&[wrap(Message::CommitAck(CommitAck {
+            committed: commit.proposal,
+            rotation_degrees: 0,
+        }))]),
+        Message::StreamStop(_) => {
+            seen.store(true, Ordering::SeqCst);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    });
+    let mut h = start_session(phone, fast_config());
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::Established { .. }));
+    negotiate(&h.commands, h264(1280, 720, 30)).await.unwrap();
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::StreamStarted { .. }));
+
+    // Deselect: the phone is told to stop, then the session ends on its own.
+    h.commands.send(SessionCommand::Shutdown).await.unwrap();
+    assert!(matches!(next_event(&mut h.events).await, SessionEvent::StreamStopped { .. }));
+    let reason = tokio::time::timeout(Duration::from_secs(2), h.session)
+        .await
+        .expect("session ends promptly")
+        .unwrap();
+    assert!(matches!(reason, SessionError::Shutdown), "got {reason:?}");
+
+    // The scripted phone handles messages on its own task: give it a moment.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !saw_stream_stop.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(saw_stream_stop.load(Ordering::SeqCst), "phone received StreamStop");
 }
