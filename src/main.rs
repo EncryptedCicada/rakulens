@@ -16,6 +16,7 @@ use rakulens::database::DbKey;
 use rakulens::model::classify::AndroidLikelihood;
 use rakulens::model::state::DeviceState;
 use rakulens::orchestrator::command::DeviceSummary;
+use rakulens::orientation::RotationChoice;
 use rakulens::session::describe_format;
 use rakulens::wire::control::{
     CameraList, CapabilityList, FocusMode, FormatProposal, MediaFormat, Resolution,
@@ -42,6 +43,9 @@ commands:
   select <key>        switch a device into accessory mode (and keep it selected)
   deselect <key>      drop the selection
   rename <key> <name> set the display name used for the camera node
+  rotate <key> <auto|0|90|180|270>
+                      rotate the picture clockwise; auto follows how the phone was
+                      held when the stream started (applies at once while streaming)
   cameras <key>       cameras, sizes and controls the phone reports
   stream <key> [WxH[@fps]] [camera]
                       negotiate a format and start streaming (default 1280x720@30)
@@ -139,6 +143,18 @@ async fn main() {
                 match (client.get_cameras(key).await, client.get_capabilities(key).await) {
                     (Ok(cameras), Ok(capabilities)) => print_cameras(&cameras, &capabilities),
                     (Err(e), _) | (_, Err(e)) => println!("error: {e}"),
+                }
+            }
+            "rotate" => {
+                let key = words.next().and_then(|w| w.parse::<DbKey>().ok());
+                let choice = words.next().and_then(RotationChoice::parse);
+                let (Some(key), Some(choice)) = (key, choice) else {
+                    println!("usage: rotate <key> <auto|0|90|180|270>");
+                    continue;
+                };
+                match client.set_rotation(key, choice).await {
+                    Ok(()) => println!("rotation set to {choice}"),
+                    Err(e) => println!("error: {e}"),
                 }
             }
             "stream" => {

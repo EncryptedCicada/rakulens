@@ -1,4 +1,5 @@
 use crate::database::DbKey;
+use crate::orientation::RotationChoice;
 use crate::error::{ManagerError, Result};
 use crate::orchestrator::command::{DeviceSummary, ManagerCommand};
 use crate::wire::control::{CameraList, CapabilityList, ControlSet, FormatProposal};
@@ -60,6 +61,16 @@ impl ClientHandle {
         self.request(|reply| ManagerCommand::RenameDisplayName {
             identity,
             name: new_name,
+            reply,
+        })
+        .await?
+    }
+
+    /// Sets the picture rotation: `Auto` follows the phone, `Fixed` forces an angle.
+    pub async fn set_rotation(&self, identity: DbKey, rotation: RotationChoice) -> Result<()> {
+        self.request(|reply| ManagerCommand::SetRotation {
+            identity,
+            rotation,
             reply,
         })
         .await?

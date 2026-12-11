@@ -3,6 +3,8 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
+use crate::orientation::Rotation;
+use crate::pipeline::StreamSpec;
 use crate::aoa::driver::AoaBulkDriver;
 use crate::aoa::handshake::trigger_aoa_mode;
 use crate::discoverer::command::DiscovererCommand;
@@ -86,8 +88,12 @@ pub struct SessionHandle {
     /// Aborting the task drops its USB handles (and its frame channel, ending the pipeline).
     pub abort: tokio::task::AbortHandle,
     pub commands: mpsc::Sender<SessionCommand>,
-    /// Committed stream format for the session's pipeline thread (`None` = not streaming).
-    pub format: tokio::sync::watch::Sender<Option<crate::wire::control::FormatProposal>>,
+    /// Committed stream format and rotation for the session's pipeline thread (`None` = not
+    /// streaming).
+    pub stream: tokio::sync::watch::Sender<Option<StreamSpec>>,
+    /// The phone's rotation suggestion for the current stream, kept so a later `SetRotation`
+    /// back to `Auto` can return to it.
+    pub suggested_rotation: Rotation,
 }
 
 /// Commands queued for a session before the manager reports it busy.
@@ -285,6 +291,29 @@ impl DeviceManager {
                 } else {
                     let _ = reply.send(Err(ManagerError::DeviceNotFound.into()));
                 }
+            }
+            ManagerCommand::SetRotation {
+                identity,
+                rotation,
+                reply,
+            } => {
+                let Some(item) = self.device_db.get_mut(&identity) else {
+                    let _ = reply.send(Err(ManagerError::DeviceNotFound.into()));
+                    return Ok(());
+                };
+                item.0.runtime_opts.rotation = rotation;
+                // Streaming: rebuild the camera node with the new rotation right away.
+                if let Some(handle) = self.sessions.running.get(&identity) {
+                    let applied = rotation.resolve(handle.suggested_rotation);
+                    handle.stream.send_if_modified(|spec| match spec {
+                        Some(spec) if spec.rotation != applied => {
+                            spec.rotation = applied;
+                            true
+                        }
+                        _ => false,
+                    });
+                }
+                let _ = reply.send(Ok(()));
             }
             ManagerCommand::GetCapabilities { identity, reply } => {
                 let result = match self.device_db.get(&identity) {
@@ -758,10 +787,10 @@ impl DeviceManager {
 
         let (frames_tx, frames_rx) = mpsc::channel(FRAME_BUFFER);
         let (commands_tx, commands_rx) = mpsc::channel(SESSION_COMMAND_BUFFER);
-        let (format_tx, format_rx) = tokio::sync::watch::channel(None);
+        let (stream_tx, stream_rx) = tokio::sync::watch::channel(None);
         // The consumer thread ends by itself once the session drops `frames_tx`.
         if let Err(e) =
-            pipeline::spawn_consumer(db_key, node_name, description, frames_rx, format_rx)
+            pipeline::spawn_consumer(db_key, node_name, description, frames_rx, stream_rx)
         {
             warn!("Couldn't start the video pipeline thread for device db-key {db_key}: {e}");
         }
@@ -802,7 +831,8 @@ impl DeviceManager {
             SessionHandle {
                 abort: task.abort_handle(),
                 commands: commands_tx,
-                format: format_tx,
+                stream: stream_tx,
+                suggested_rotation: Rotation::None,
             },
         );
     }
@@ -863,16 +893,31 @@ impl DeviceManager {
                     item.0.runtime_opts.capabilities = Some(capabilities);
                 }
             }
-            SessionEvent::StreamStarted { db_key, format } => {
-                // The pipeline thread builds (or rebuilds) for this format.
-                if let Some(handle) = self.sessions.running.get(&db_key) {
-                    let _ = handle.format.send(Some(format.clone()));
+            SessionEvent::StreamStarted {
+                db_key,
+                format,
+                rotation,
+            } => {
+                let choice = self
+                    .device_db
+                    .get(&db_key)
+                    .map(|item| item.0.runtime_opts.rotation)
+                    .unwrap_or_default();
+                let applied = choice.resolve(rotation);
+                info!("Device db-key {db_key}: phone suggests rotating {rotation}, setting is {choice}: rotating {applied}.");
+                // The pipeline thread builds (or rebuilds) for this spec.
+                if let Some(handle) = self.sessions.running.get_mut(&db_key) {
+                    handle.suggested_rotation = rotation;
+                    let _ = handle.stream.send(Some(StreamSpec {
+                        format: format.clone(),
+                        rotation: applied,
+                    }));
                 }
                 self.set_streaming(db_key, Some(format));
             }
             SessionEvent::StreamStopped { db_key } => {
                 if let Some(handle) = self.sessions.running.get(&db_key) {
-                    let _ = handle.format.send(None);
+                    let _ = handle.stream.send(None);
                 }
                 self.set_streaming(db_key, None);
             }

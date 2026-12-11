@@ -19,6 +19,7 @@ use bytes::Bytes;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use rakulens::orientation::Rotation;
 use rakulens::pipeline::{CameraPipeline, DEFAULT_RAW_FORMAT, PipelineSink};
 use rakulens::wire::control::MediaFormat;
 use rakulens::wire::reassembly::AccessUnit;
@@ -50,6 +51,7 @@ fn main() {
             raw_format: raw_format.clone(),
         },
         Some(30),
+        Rotation::None,
     )
     .expect("camera pipeline (are the GStreamer plugins from `nix develop` available?)");
     println!(

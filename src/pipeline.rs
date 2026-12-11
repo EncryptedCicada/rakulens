@@ -29,6 +29,7 @@ use tracing::{debug, info, warn};
 
 use crate::database::DbKey;
 use crate::error::{PipelineError, PipelineResult};
+use crate::orientation::Rotation;
 use crate::wire::control::FormatProposal;
 use crate::wire::reassembly::AccessUnit;
 
@@ -53,6 +54,13 @@ pub const H264_DECODERS: &[(&str, bool)] = &[
 // TODO: [feature] Our own PipeWire producer could send single-block I420 and offer several
 // formats/sizes (see vault `Planning/Circle Back`).
 pub const DEFAULT_RAW_FORMAT: &str = "YUY2";
+
+/// What a session's pipeline is built for: the committed format and how to rotate it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamSpec {
+    pub format: FormatProposal,
+    pub rotation: Rotation,
+}
 
 /// Decoded frames queued between decoder and PipeWire before old ones get dropped.
 const SINK_QUEUE_BUFFERS: u32 = 2;
@@ -123,7 +131,13 @@ impl CameraPipeline {
     /// \[**NOTE**\]: Phone encoders often write no frame rate into the H.264 stream. Without
     /// this the decoded caps say `framerate=0/1` (variable), and libwebrtc consumers (Firefox,
     /// Chromium), which request an exact rate, fail with "no more input formats".
-    pub fn new(sink: PipelineSink, frame_rate: Option<u32>) -> PipelineResult<Self> {
+    ///
+    /// `rotation` turns the decoded frames (clockwise); a quarter turn makes the node portrait.
+    pub fn new(
+        sink: PipelineSink,
+        frame_rate: Option<u32>,
+        rotation: Rotation,
+    ) -> PipelineResult<Self> {
         gst::init().map_err(PipelineError::Init)?;
 
         let mut input_caps = gst::Caps::builder("video/x-h264")
@@ -145,6 +159,9 @@ impl CameraPipeline {
 
         let parser = make("h264parse")?;
         let (decoder_name, decoder) = pick_decoder()?;
+        // Rotates in software right after decoding; passthrough for no rotation.
+        let flip = make("videoflip")?;
+        flip.set_property_from_str("video-direction", rotation.videoflip_direction());
         let convert = make("videoconvert")?;
         // Pins the offered raw format when asked; otherwise a no-op passthrough.
         let format_filter = make("capsfilter")?;
@@ -216,6 +233,7 @@ impl CameraPipeline {
             appsrc.upcast_ref::<gst::Element>(),
             &parser,
             &decoder,
+            &flip,
             &convert,
             &format_filter,
             &queue,
@@ -265,12 +283,17 @@ impl CameraPipeline {
 
         // Once negotiated, log what PipeWire consumers are offered (format, size, frame rate).
         if !self.caps_logged
-            && let Some(caps) = self.sink.static_pad("sink").and_then(|pad| pad.current_caps())
+            && let Some(caps) = self.output_caps()
         {
             info!("PipeWire node offers {caps}");
             self.caps_logged = true;
         }
         Ok(())
+    }
+
+    /// Caps arriving at the sink (what PipeWire consumers are offered), once negotiated.
+    pub fn output_caps(&self) -> Option<gst::Caps> {
+        self.sink.static_pad("sink").and_then(|pad| pad.current_caps())
     }
 
     /// Signals end of stream and waits (up to `timeout`) until everything queued has been
@@ -343,10 +366,10 @@ fn element_error(err: &gst::message::Error) -> PipelineError {
 
 /// Runs a pipeline for one session on a dedicated thread: frames in, camera node out.
 ///
-/// `format` carries the committed stream format (`None` while nothing is committed). The
-/// pipeline (and so the PipeWire node) is built on the first frame of a committed stream,
-/// rebuilt when the committed format changes or after an error, and torn down when the
-/// session closes the channel.
+/// `spec` carries the committed stream format and rotation (`None` while nothing is
+/// committed). The pipeline (and so the PipeWire node) is built on the first frame of a
+/// committed stream, rebuilt when the spec changes (new format, or the user changed the
+/// rotation) or after an error, and torn down when the session closes the channel.
 ///
 /// Frames arriving while nothing is committed are dropped: they are stale video from a
 /// previous session still draining out of the phone.
@@ -358,18 +381,18 @@ pub fn spawn_consumer(
     node_name: String,
     description: String,
     mut frames: mpsc::Receiver<AccessUnit>,
-    format: watch::Receiver<Option<FormatProposal>>,
+    spec: watch::Receiver<Option<StreamSpec>>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(format!("rakulens-pipeline-{db_key}"))
         .spawn(move || {
             let mut pipeline: Option<CameraPipeline> = None;
-            // Format the current pipeline was built for.
-            let mut built_for: Option<FormatProposal> = None;
+            // Spec the current pipeline was built for.
+            let mut built_for: Option<StreamSpec> = None;
             let mut dropped_uncommitted: u64 = 0;
 
             while let Some(frame) = frames.blocking_recv() {
-                let committed = format.borrow().clone();
+                let committed = spec.borrow().clone();
                 let Some(committed) = committed else {
                     dropped_uncommitted += 1;
                     if dropped_uncommitted == 1 {
@@ -388,10 +411,11 @@ pub fn spawn_consumer(
                         description: description.clone(),
                         raw_format: Some(DEFAULT_RAW_FORMAT.to_string()),
                     };
-                    match CameraPipeline::new(sink, Some(committed.frame_rate_fps)) {
+                    let rotation = committed.rotation;
+                    match CameraPipeline::new(sink, Some(committed.format.frame_rate_fps), rotation) {
                         Ok(p) => {
                             info!(
-                                "[{db_key}] Camera node '{description}' up ({}).",
+                                "[{db_key}] Camera node '{description}' up ({}, rotated {rotation}).",
                                 p.decoder_name()
                             );
                             pipeline = Some(p);

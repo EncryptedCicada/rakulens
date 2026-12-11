@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::orientation::RotationChoice;
 use crate::{
     database::DbKey,
     model::{
@@ -36,6 +37,14 @@ pub enum ManagerCommand {
     RenameDisplayName {
         identity: DbKey,
         name: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+
+    /// Sets how the device's picture is rotated. Applies to the running stream at once
+    /// (the camera node is rebuilt) and to later streams.
+    SetRotation {
+        identity: DbKey,
+        rotation: RotationChoice,
         reply: oneshot::Sender<Result<()>>,
     },
 

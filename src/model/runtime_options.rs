@@ -1,4 +1,5 @@
 use crate::model::state::DeviceState;
+use crate::orientation::RotationChoice;
 use crate::wire::control::{CameraList, CapabilityList, FormatProposal};
 
 pub struct RuntimeOptions {
@@ -16,6 +17,8 @@ pub struct RuntimeOptions {
     pub state: DeviceState,
     /// \[**OPTIONAL**\] Set when user wants a custom Pipewire Node Name.
     pub pw_name: Option<String>,
+    /// How to rotate the picture: the phone's suggestion (default) or a fixed angle.
+    pub rotation: RotationChoice,
     /// Cameras the phone reported after the protocol Hello.
     pub cameras: Option<CameraList>,
     /// Stores the capabilities of the device camera hardware after negotiation.
@@ -49,6 +52,7 @@ impl Default for RuntimeOptions {
             is_selected: false,
             state: DeviceState::Missing,
             pw_name: None,
+            rotation: RotationChoice::Auto,
             cameras: None,
             capabilities: None,
             active_format: None,

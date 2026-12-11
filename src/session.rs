@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info, trace, warn};
 
+use crate::orientation::Rotation;
 use crate::aoa::driver::AoaWriter;
 use crate::database::DbKey;
 use crate::error::{AoaError, AoaResult, NegotiationError, SessionError, SessionResult};
@@ -103,8 +104,13 @@ pub enum SessionEvent {
     Established { db_key: DbKey, peer: Hello },
     Cameras { db_key: DbKey, cameras: CameraList },
     Capabilities { db_key: DbKey, capabilities: CapabilityList },
-    /// Phone acknowledged the commit; frames will follow.
-    StreamStarted { db_key: DbKey, format: FormatProposal },
+    /// Phone acknowledged the commit; frames will follow. `rotation` is the phone's
+    /// suggestion for an upright picture (the user may override it).
+    StreamStarted {
+        db_key: DbKey,
+        format: FormatProposal,
+        rotation: Rotation,
+    },
     /// We asked the phone to stop streaming.
     StreamStopped { db_key: DbKey },
     /// Session ended. Always the last event of a session.
@@ -476,7 +482,9 @@ impl HostSession {
                 return Ok(vec![wrap(Message::Pong(Pong { nonce: ping.nonce }))]);
             }
             Message::ProbeResponse(response) => return Ok(self.on_probe_response(response)),
-            Message::CommitAck(ack) => return Ok(self.on_commit_ack(ack.committed).await),
+            Message::CommitAck(ack) => {
+                return Ok(self.on_commit_ack(ack.committed, ack.rotation_degrees).await);
+            }
             Message::Error(error) => return self.on_error(error),
             other => warn!("[{db_key}] Unexpected control message from phone: {other:?}"),
         }
@@ -518,7 +526,11 @@ impl HostSession {
         }))]
     }
 
-    async fn on_commit_ack(&mut self, committed: Option<FormatProposal>) -> Vec<ControlMessage> {
+    async fn on_commit_ack(
+        &mut self,
+        committed: Option<FormatProposal>,
+        rotation_degrees: u32,
+    ) -> Vec<ControlMessage> {
         let Negotiation::Committing { .. } = self.negotiation else {
             warn!("[{}] CommitAck without a pending commit; ignored.", self.db_key);
             return Vec::new();
@@ -539,9 +551,15 @@ impl HostSession {
         // treating the switch as damage.
         self.assembler = FrameAssembler::default();
         let _ = reply.send(Ok(committed.clone()));
+        // Older phones send 0 (no rotation), which is what they always meant.
+        let rotation = Rotation::from_degrees(rotation_degrees).unwrap_or_else(|| {
+            warn!("[{}] Phone suggested an odd rotation ({rotation_degrees}°); ignoring it.", self.db_key);
+            Rotation::None
+        });
         self.emit(SessionEvent::StreamStarted {
             db_key: self.db_key,
             format: committed,
+            rotation,
         })
         .await;
         vec![wrap(Message::StreamStart(StreamStart {}))]

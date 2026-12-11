@@ -9,6 +9,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::time::Duration;
 
 use bytes::BytesMut;
+use rakulens::orientation::Rotation;
 use rakulens::database::DbKey;
 use rakulens::error::{AoaError, AoaResult, NegotiationError, SessionError};
 use rakulens::session::{
@@ -322,6 +323,8 @@ async fn counter_offer_is_committed_and_frames_flow() {
         }))]),
         Message::CommitRequest(commit) => control_bytes(&[wrap(Message::CommitAck(CommitAck {
             committed: commit.proposal,
+            // Held upright: the back camera's frames need a quarter turn.
+            rotation_degrees: 90,
         }))]),
         Message::StreamStart(_) => stream.clone(),
         _ => Vec::new(),
@@ -333,7 +336,10 @@ async fn counter_offer_is_committed_and_frames_flow() {
     assert_eq!(committed.resolution.unwrap().height, 720, "counter-offer committed");
     assert!(matches!(
         next_event(&mut h.events).await,
-        SessionEvent::StreamStarted { .. }
+        SessionEvent::StreamStarted {
+            rotation: Rotation::Clockwise90,
+            ..
+        }
     ));
 
     let mut payloads = Vec::new();
@@ -520,6 +526,7 @@ async fn large_keyframe_fragmented_like_the_phone_is_reassembled() {
         }))]),
         Message::CommitRequest(commit) => control_bytes(&[wrap(Message::CommitAck(CommitAck {
             committed: commit.proposal,
+            rotation_degrees: 0,
         }))]),
         Message::StreamStart(_) => stream.clone(),
         _ => Vec::new(),
