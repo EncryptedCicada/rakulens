@@ -48,6 +48,14 @@ pub enum ManagerCommand {
         reply: oneshot::Sender<Result<()>>,
     },
 
+    /// Turns left-right mirroring on or off. Applies to the running stream at once (the camera
+    /// node is rebuilt) and to later streams.
+    SetMirror {
+        identity: DbKey,
+        mirror: bool,
+        reply: oneshot::Sender<Result<()>>,
+    },
+
     GetCapabilities {
         identity: DbKey,
         reply: oneshot::Sender<Result<CapabilityList>>,

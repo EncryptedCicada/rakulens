@@ -1,4 +1,5 @@
-//! Picture rotation: what the phone suggests and what the user may force instead.
+//! Picture rotation and mirroring: what the phone suggests and what the user may force
+//! instead.
 //!
 //! Phones send frames as the camera sensor delivers them (landscape, in the sensor's own
 //! orientation). The phone tells us at commit time how far to turn them for an upright
@@ -42,13 +43,23 @@ impl Rotation {
         matches!(self, Self::Clockwise90 | Self::Clockwise270)
     }
 
-    /// The `video-direction` value of GStreamer's `videoflip` for this rotation.
-    pub fn videoflip_direction(self) -> &'static str {
-        match self {
-            Self::None => "identity",
-            Self::Clockwise90 => "90r",
-            Self::Upside180 => "180",
-            Self::Clockwise270 => "90l",
+    /// The `video-direction` value of GStreamer's `videoflip` for this rotation, optionally
+    /// followed by a left-right mirror of the rotated (upright) picture.
+    ///
+    /// \[**NOTE**\]: videoflip takes one direction, so rotate-then-mirror is folded into a
+    /// single flip: 90° + mirror is a transpose (`ul-lr`), 270° + mirror the other diagonal
+    /// (`ur-ll`), 180° + mirror a vertical flip. `tests/pipeline.rs` checks this against the
+    /// two-step version.
+    pub fn videoflip_direction(self, mirror: bool) -> &'static str {
+        match (self, mirror) {
+            (Self::None, false) => "identity",
+            (Self::Clockwise90, false) => "90r",
+            (Self::Upside180, false) => "180",
+            (Self::Clockwise270, false) => "90l",
+            (Self::None, true) => "horiz",
+            (Self::Clockwise90, true) => "ul-lr",
+            (Self::Upside180, true) => "vert",
+            (Self::Clockwise270, true) => "ur-ll",
         }
     }
 }

@@ -52,6 +52,7 @@ fn main() {
         },
         Some(30),
         Rotation::None,
+        false,
     )
     .expect("camera pipeline (are the GStreamer plugins from `nix develop` available?)");
     println!(

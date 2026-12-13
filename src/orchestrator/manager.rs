@@ -88,8 +88,8 @@ pub struct SessionHandle {
     /// Aborting the task drops its USB handles (and its frame channel, ending the pipeline).
     pub abort: tokio::task::AbortHandle,
     pub commands: mpsc::Sender<SessionCommand>,
-    /// Committed stream format and rotation for the session's pipeline thread (`None` = not
-    /// streaming).
+    /// Committed stream format, rotation and mirroring for the session's pipeline thread
+    /// (`None` = not streaming).
     pub stream: tokio::sync::watch::Sender<Option<StreamSpec>>,
     /// The phone's rotation suggestion for the current stream, kept so a later `SetRotation`
     /// back to `Auto` can return to it.
@@ -308,6 +308,28 @@ impl DeviceManager {
                     handle.stream.send_if_modified(|spec| match spec {
                         Some(spec) if spec.rotation != applied => {
                             spec.rotation = applied;
+                            true
+                        }
+                        _ => false,
+                    });
+                }
+                let _ = reply.send(Ok(()));
+            }
+            ManagerCommand::SetMirror {
+                identity,
+                mirror,
+                reply,
+            } => {
+                let Some(item) = self.device_db.get_mut(&identity) else {
+                    let _ = reply.send(Err(ManagerError::DeviceNotFound.into()));
+                    return Ok(());
+                };
+                item.0.runtime_opts.mirror = mirror;
+                // Streaming: rebuild the camera node mirrored (or not) right away.
+                if let Some(handle) = self.sessions.running.get(&identity) {
+                    handle.stream.send_if_modified(|spec| match spec {
+                        Some(spec) if spec.mirror != mirror => {
+                            spec.mirror = mirror;
                             true
                         }
                         _ => false,
@@ -918,10 +940,10 @@ impl DeviceManager {
                 format,
                 rotation,
             } => {
-                let choice = self
+                let (choice, mirror) = self
                     .device_db
                     .get(&db_key)
-                    .map(|item| item.0.runtime_opts.rotation)
+                    .map(|item| (item.0.runtime_opts.rotation, item.0.runtime_opts.mirror))
                     .unwrap_or_default();
                 let applied = choice.resolve(rotation);
                 info!("Device db-key {db_key}: phone suggests rotating {rotation}, setting is {choice}: rotating {applied}.");
@@ -931,6 +953,7 @@ impl DeviceManager {
                     let _ = handle.stream.send(Some(StreamSpec {
                         format: format.clone(),
                         rotation: applied,
+                        mirror,
                     }));
                 }
                 self.set_streaming(db_key, Some(format));

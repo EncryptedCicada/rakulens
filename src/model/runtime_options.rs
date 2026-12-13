@@ -19,6 +19,9 @@ pub struct RuntimeOptions {
     pub pw_name: Option<String>,
     /// How to rotate the picture: the phone's suggestion (default) or a fixed angle.
     pub rotation: RotationChoice,
+    /// Flip the picture left-right (after rotating). Off by default: like a real webcam we
+    /// send the true picture, and call apps mirror only their own preview.
+    pub mirror: bool,
     /// Cameras the phone reported after the protocol Hello.
     pub cameras: Option<CameraList>,
     /// Stores the capabilities of the device camera hardware after negotiation.
@@ -53,6 +56,7 @@ impl Default for RuntimeOptions {
             state: DeviceState::Missing,
             pw_name: None,
             rotation: RotationChoice::Auto,
+            mirror: false,
             cameras: None,
             capabilities: None,
             active_format: None,

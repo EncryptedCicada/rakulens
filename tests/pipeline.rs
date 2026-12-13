@@ -71,7 +71,7 @@ fn every_frame_is_decoded() {
 
     let decoded = Arc::new(AtomicU64::new(0));
     let mut pipeline =
-        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30), Rotation::None).unwrap();
+        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30), Rotation::None, false).unwrap();
     for unit in &units {
         pipeline.push(unit).unwrap();
     }
@@ -90,7 +90,7 @@ fn stream_joined_mid_gop_recovers_at_next_keyframe() {
 
     let decoded = Arc::new(AtomicU64::new(0));
     let mut pipeline =
-        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30), Rotation::None).unwrap();
+        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30), Rotation::None, false).unwrap();
     // Skip the first keyframe and the 4 deltas after it.
     for unit in &units[5..] {
         let _ = pipeline.push(unit);
@@ -114,7 +114,7 @@ fn quarter_turn_makes_the_picture_portrait() {
 
     let decoded = Arc::new(AtomicU64::new(0));
     let mut pipeline =
-        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30), Rotation::Clockwise90)
+        CameraPipeline::new(PipelineSink::Counting(decoded.clone()), Some(30), Rotation::Clockwise90, false)
             .unwrap();
     for unit in &units {
         pipeline.push(unit).unwrap();
@@ -132,4 +132,44 @@ fn quarter_turn_makes_the_picture_portrait() {
     // Encoded as 320x240 (landscape), out as 240x320.
     assert_eq!((s.get::<i32>("width").unwrap(), s.get::<i32>("height").unwrap()), (240, 320));
     pipeline.finish(Duration::from_secs(10)).unwrap();
+}
+
+/// Raw frames of a 64x48 test pattern after `flips` (videoflip directions, applied in order).
+fn flipped_frames(flips: &[&str]) -> Option<Vec<Vec<u8>>> {
+    gst::init().ok()?;
+    if gst::ElementFactory::find("videoflip").is_none() {
+        eprintln!("skipping: GStreamer element 'videoflip' not available");
+        return None;
+    }
+    let chain: String = flips.iter().map(|d| format!(" ! videoflip video-direction={d}")).collect();
+    let pipeline = gst::parse::launch(&format!(
+        "videotestsrc num-buffers=3 pattern=smpte ! video/x-raw,format=I420,width=64,height=48 \
+         {chain} ! appsink name=out sync=false"
+    ))
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = pipeline.by_name("out").unwrap().downcast::<gst_app::AppSink>().unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let mut frames = Vec::new();
+    while let Ok(sample) = sink.pull_sample() {
+        frames.push(sample.buffer().unwrap().map_readable().unwrap().to_vec());
+    }
+    pipeline.set_state(gst::State::Null).unwrap();
+    Some(frames)
+}
+
+#[test]
+fn mirrored_rotations_match_rotate_then_mirror() {
+    // The single direction we configure must equal "rotate, then flip left-right".
+    for rotation in [Rotation::None, Rotation::Clockwise90, Rotation::Upside180, Rotation::Clockwise270] {
+        let Some(two_step) = flipped_frames(&[rotation.videoflip_direction(false), "horiz"]) else {
+            return;
+        };
+        let one_step = flipped_frames(&[rotation.videoflip_direction(true)]).unwrap();
+        assert_eq!(one_step, two_step, "{rotation} + mirror");
+    }
+    // The pattern isn't symmetric, so a wrong mapping would show: the other diagonal differs.
+    let two_step = flipped_frames(&["90r", "horiz"]).unwrap();
+    assert_ne!(flipped_frames(&["ur-ll"]).unwrap(), two_step);
 }

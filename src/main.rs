@@ -46,6 +46,8 @@ commands:
   rotate <key> <auto|0|90|180|270>
                       rotate the picture clockwise; auto follows how the phone was
                       held when the stream started (applies at once while streaming)
+  mirror <key> <on|off>
+                      flip the picture left-right (applies at once while streaming)
   cameras <key>       cameras, sizes and controls the phone reports
   stream <key> [WxH[@fps]] [camera]
                       negotiate a format and start streaming (default 1280x720@30)
@@ -154,6 +156,22 @@ async fn main() {
                 };
                 match client.set_rotation(key, choice).await {
                     Ok(()) => println!("rotation set to {choice}"),
+                    Err(e) => println!("error: {e}"),
+                }
+            }
+            "mirror" => {
+                let key = words.next().and_then(|w| w.parse::<DbKey>().ok());
+                let mirror = match words.next() {
+                    Some("on") => Some(true),
+                    Some("off") => Some(false),
+                    _ => None,
+                };
+                let (Some(key), Some(mirror)) = (key, mirror) else {
+                    println!("usage: mirror <key> <on|off>");
+                    continue;
+                };
+                match client.set_mirror(key, mirror).await {
+                    Ok(()) => println!("mirroring {}", if mirror { "on" } else { "off" }),
                     Err(e) => println!("error: {e}"),
                 }
             }

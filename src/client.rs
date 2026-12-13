@@ -76,6 +76,16 @@ impl ClientHandle {
         .await?
     }
 
+    /// Turns left-right mirroring of the picture on or off.
+    pub async fn set_mirror(&self, identity: DbKey, mirror: bool) -> Result<()> {
+        self.request(|reply| ManagerCommand::SetMirror {
+            identity,
+            mirror,
+            reply,
+        })
+        .await?
+    }
+
     /// Capabilities reported by the phone after the protocol Hello.
     /// Errors with `CapabilitiesNotAvailable` until a session has exchanged them.
     pub async fn get_capabilities(&self, identity: DbKey) -> Result<CapabilityList> {

@@ -60,6 +60,8 @@ pub const DEFAULT_RAW_FORMAT: &str = "YUY2";
 pub struct StreamSpec {
     pub format: FormatProposal,
     pub rotation: Rotation,
+    /// Flip the (rotated, upright) picture left-right.
+    pub mirror: bool,
 }
 
 /// Decoded frames queued between decoder and PipeWire before old ones get dropped.
@@ -133,10 +135,12 @@ impl CameraPipeline {
     /// Chromium), which request an exact rate, fail with "no more input formats".
     ///
     /// `rotation` turns the decoded frames (clockwise); a quarter turn makes the node portrait.
+    /// `mirror` then flips the upright picture left-right.
     pub fn new(
         sink: PipelineSink,
         frame_rate: Option<u32>,
         rotation: Rotation,
+        mirror: bool,
     ) -> PipelineResult<Self> {
         gst::init().map_err(PipelineError::Init)?;
 
@@ -159,9 +163,9 @@ impl CameraPipeline {
 
         let parser = make("h264parse")?;
         let (decoder_name, decoder) = pick_decoder()?;
-        // Rotates in software right after decoding; passthrough for no rotation.
+        // Rotates/mirrors in software right after decoding; passthrough when neither is set.
         let flip = make("videoflip")?;
-        flip.set_property_from_str("video-direction", rotation.videoflip_direction());
+        flip.set_property_from_str("video-direction", rotation.videoflip_direction(mirror));
         let convert = make("videoconvert")?;
         // Pins the offered raw format when asked; otherwise a no-op passthrough.
         let format_filter = make("capsfilter")?;
@@ -366,10 +370,10 @@ fn element_error(err: &gst::message::Error) -> PipelineError {
 
 /// Runs a pipeline for one session on a dedicated thread: frames in, camera node out.
 ///
-/// `spec` carries the committed stream format and rotation (`None` while nothing is
-/// committed). The pipeline (and so the PipeWire node) is built on the first frame of a
+/// `spec` carries the committed stream format, rotation and mirroring (`None` while nothing
+/// is committed). The pipeline (and so the PipeWire node) is built on the first frame of a
 /// committed stream, rebuilt when the spec changes (new format, or the user changed the
-/// rotation) or after an error, and torn down when the session closes the channel.
+/// rotation or mirroring) or after an error, and torn down when the session closes the channel.
 ///
 /// Frames arriving while nothing is committed are dropped: they are stale video from a
 /// previous session still draining out of the phone.
@@ -411,12 +415,14 @@ pub fn spawn_consumer(
                         description: description.clone(),
                         raw_format: Some(DEFAULT_RAW_FORMAT.to_string()),
                     };
-                    let rotation = committed.rotation;
-                    match CameraPipeline::new(sink, Some(committed.format.frame_rate_fps), rotation) {
+                    let (rotation, mirror) = (committed.rotation, committed.mirror);
+                    let fps = Some(committed.format.frame_rate_fps);
+                    match CameraPipeline::new(sink, fps, rotation, mirror) {
                         Ok(p) => {
                             info!(
-                                "[{db_key}] Camera node '{description}' up ({}, rotated {rotation}).",
-                                p.decoder_name()
+                                "[{db_key}] Camera node '{description}' up ({}, rotated {rotation}{}).",
+                                p.decoder_name(),
+                                if mirror { ", mirrored" } else { "" },
                             );
                             pipeline = Some(p);
                             built_for = Some(committed);
